@@ -26,6 +26,8 @@ from lmcache.v1.metadata import LMCacheMetadata
 from lmcache.v1.token_database import TokenDatabase
 import torch
 
+from lmcache_ascend.profiling import mstx_range
+
 logger = init_logger(__name__)
 
 ProcessedChunk = Tuple[CacheEngineKey, MemoryObj, int, int]
@@ -681,6 +683,12 @@ class AscendLMCacheEngine(LMCacheEngine):
                 self._pipelined_sharded_broadcast_and_load(
                     reordered_chunks, ret_mask, **kwargs
                 )
+        elif len(reordered_chunks) > 0:
+            with retrieve_stats.profile_to_gpu():
+                _, memory_objs, starts, ends = zip(*reordered_chunks, strict=False)
+                self.gpu_connector.batched_to_gpu(
+                    list(memory_objs), list(starts), list(ends), **kwargs
+                )
 
         # --- Cleanup ---
         # When save_only_first_rank is set, the sharded-broadcast pipeline
@@ -808,7 +816,10 @@ class AscendLMCacheEngine(LMCacheEngine):
 
         store_stats = self.stats_monitor.on_store_request(num_to_store_tokens)
 
-        with store_stats.profile_process_tokens():
+        with (
+            mstx_range("lmcache.store.prepare"),
+            store_stats.profile_process_tokens(),
+        ):
             prev_key = 0
             for start, end, key in self.token_database.process_tokens(
                 tokens,

@@ -20,6 +20,8 @@ from vllm.distributed.parallel_state import get_pp_group
 from vllm.v1.request import RequestStatus
 import torch
 
+from lmcache_ascend.profiling import mstx_range
+
 if TYPE_CHECKING:
     # Third Party
     from vllm.forward_context import ForwardContext
@@ -182,11 +184,14 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
                 assert len(slot_mapping) == len(token_ids)
 
                 # lmcache-ascend start ---------------------
-                slot_mapping = slot_mapping.pin_memory()
-                with torch.npu.stream(self.lmcache_engine.gpu_connector.store_stream):
-                    slot_mapping_npu = slot_mapping.to(
-                        device="npu", dtype=torch.long, non_blocking=True
-                    )
+                with mstx_range("lmcache.store.slot_mapping"):
+                    slot_mapping = slot_mapping.pin_memory()
+                    with torch.npu.stream(
+                        self.lmcache_engine.gpu_connector.store_stream
+                    ):
+                        slot_mapping_npu = slot_mapping.to(
+                            device="npu", dtype=torch.long, non_blocking=True
+                        )
                 # lmcache-ascend end ---------------------
 
                 if persist_remote_skip is not None:

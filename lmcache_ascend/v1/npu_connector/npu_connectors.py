@@ -21,6 +21,7 @@ from lmcache.v1.metadata import LMCacheMetadata
 import torch
 
 # First Party
+from lmcache_ascend.profiling import mstx_range
 from lmcache_ascend.v1.kv_format import KVCacheFormat
 from lmcache_ascend.v1.proxy_memory_obj import ProxyMemoryObj
 from lmcache_ascend.v1.transfer_context import AscendBaseTransferContext
@@ -1127,14 +1128,17 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
         start_event.record(self.store_stream)
 
         for memory_obj, start, end in zip(memory_objs, starts, ends, strict=False):
-            if is_310p():
-                self.from_gpu_310p(memory_obj, start, end, **kwargs)
-            else:
-                self.from_gpu(memory_obj, start, end, **kwargs)
+            with mstx_range("lmcache.store.chunk_submit"):
+                if is_310p():
+                    self.from_gpu_310p(memory_obj, start, end, **kwargs)
+                else:
+                    self.from_gpu(memory_obj, start, end, **kwargs)
 
         end_event.record(self.store_stream)
-        self.store_stream.synchronize()
-        from_gpu_time = start_event.elapsed_time(end_event)
+        with mstx_range("lmcache.store.wait"):
+            self.store_stream.synchronize()
+        with mstx_range("lmcache.store.measure"):
+            from_gpu_time = start_event.elapsed_time(end_event)
 
         return from_gpu_time / 1000.0  # convert to seconds
 
