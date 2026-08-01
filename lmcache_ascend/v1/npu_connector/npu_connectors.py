@@ -1166,8 +1166,12 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
 
         self.kv_format: KVCacheFormat = KVCacheFormat.UNDEFINED
 
-        # layerwise mode currently does not support MLA
         self.use_mla = kwargs.get("use_mla", False)
+        self.kv_cache_pointers_on_gpu: dict[int, torch.Tensor] = {}
+        self.kvcaches_device: Optional[torch.device] = None
+        self.page_buffer_size = 0
+        self.kv_lora_rank = 0
+        self.qk_rope_head_dim = 0
 
     def _lazy_initialize_buffer(self, kv_caches):
         """
@@ -1181,9 +1185,7 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
         - New SEPARATE_KV: tuple(key_tensor, value_tensor) where each is
           [num_blocks, block_size, num_heads, head_size]
         """
-        if self.use_gpu and self.gpu_buffer_allocator is None:
-            logger.info("Lazily initializing GPU buffer.")
-
+        if self.kv_format == KVCacheFormat.UNDEFINED:
             self.kv_format = KVCacheFormat.detect(kv_caches, use_mla=self.use_mla)
 
             if self.kv_format == KVCacheFormat.UNDEFINED:
@@ -1196,9 +1198,19 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
 
             first_layer_cache = kv_caches[0]
 
-            if self.kv_format == KVCacheFormat.SEPARATE_KV:
+            if self.kv_format == KVCacheFormat.MLA_KV:
+                key_tensor, value_tensor = first_layer_cache
+                self.kvcaches_device = key_tensor.device
+                self.page_buffer_size = key_tensor.shape[0] * key_tensor.shape[1]
+                self.kv_lora_rank = key_tensor.shape[-1]
+                self.qk_rope_head_dim = value_tensor.shape[-1]
+                self.vllm_two_major = False
+                k_cache_shape_per_layer = key_tensor.shape
+
+            elif self.kv_format == KVCacheFormat.SEPARATE_KV:
                 key_tensor = first_layer_cache[0]
                 value_tensor = first_layer_cache[1]
+                self.kvcaches_device = key_tensor.device
 
                 assert key_tensor.shape == value_tensor.shape, (
                     f"Key and Value tensors must have identical shapes, "
@@ -1209,6 +1221,7 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
                 self.vllm_two_major = False
 
             elif self.kv_format == KVCacheFormat.MERGED_KV:
+                self.kvcaches_device = first_layer_cache.device
                 assert (
                     first_layer_cache.shape[0] == 2 or first_layer_cache.shape[1] == 2
                 ), (
@@ -1229,6 +1242,32 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
             else:
                 raise ValueError(f"Unsupported KV cache format: {self.kv_format}")
 
+            logger.info(
+                "Initialized layerwise KV metadata: format=%s, "
+                "tokens_per_layer=%d",
+                self.kv_format.name,
+                k_cache_shape_per_layer[0] * k_cache_shape_per_layer[1],
+            )
+
+        if self.use_gpu and self.gpu_buffer_allocator is None:
+            logger.info("Lazily initializing GPU buffer.")
+
+            first_layer_cache = kv_caches[0]
+            if self.kv_format == KVCacheFormat.MLA_KV:
+                key_tensor, value_tensor = first_layer_cache
+                k_cache_shape_per_layer = key_tensor.shape
+                num_elements = key_tensor.numel() + value_tensor.numel()
+            elif self.kv_format == KVCacheFormat.SEPARATE_KV:
+                key_tensor, value_tensor = first_layer_cache
+                k_cache_shape_per_layer = key_tensor.shape
+                num_elements = key_tensor.numel() + value_tensor.numel()
+            else:
+                if self.vllm_two_major:
+                    k_cache_shape_per_layer = first_layer_cache[0].shape
+                else:
+                    k_cache_shape_per_layer = first_layer_cache[:, 0].shape
+                num_elements = k_cache_shape_per_layer.numel() * 2
+
             max_tokens = k_cache_shape_per_layer[0] * k_cache_shape_per_layer[1]
 
             logger.info(
@@ -1238,13 +1277,66 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
                 f"  - Max tokens: {max_tokens}"
             )
 
-            num_elements_key = k_cache_shape_per_layer.numel()
-            num_elements = num_elements_key * 2
             gpu_buffer_size = num_elements * self.element_size
 
             self.gpu_buffer_allocator = GPUMemoryAllocator(
                 gpu_buffer_size, device=self.device
             )
+
+    def _initialize_mla_pointers(self) -> torch.Tensor:
+        assert self.kvcaches is not None
+        assert self.kvcaches_device is not None
+
+        device_index = self.kvcaches_device.index
+        assert device_index is not None
+        if device_index in self.kv_cache_pointers_on_gpu:
+            return self.kv_cache_pointers_on_gpu[device_index]
+
+        pointers = []
+        for key_cache, value_cache in self.kvcaches:
+            pointers.extend((key_cache.data_ptr(), value_cache.data_ptr()))
+
+        pointers_cpu = torch.tensor(pointers, dtype=torch.int64, device="cpu")
+        pointers_npu = pointers_cpu.to(self.kvcaches_device)
+        self.kv_cache_pointers_on_gpu[device_index] = pointers_npu
+        return pointers_npu
+
+    def _transfer_mla_layer(
+        self,
+        tensor: torch.Tensor,
+        layer_id: int,
+        slot_mapping: torch.Tensor,
+        from_gpu: bool,
+    ) -> None:
+        assert self.kvcaches_device is not None
+        expected_hidden_dim = self.kv_lora_rank + self.qk_rope_head_dim
+        if tensor.ndim != 2 or tensor.shape != (
+            len(slot_mapping),
+            expected_hidden_dim,
+        ):
+            raise ValueError(
+                "Unexpected layerwise MLA tensor shape: "
+                f"expected ({len(slot_mapping)}, {expected_hidden_dim}), "
+                f"got {tuple(tensor.shape)}"
+            )
+
+        layer_pointers = self._initialize_mla_pointers()[
+            layer_id * 2 : layer_id * 2 + 2
+        ]
+        layer_tensor = tensor.view(1, 1, len(slot_mapping), expected_hidden_dim)
+        lmc_ops.multi_layer_kv_transfer(
+            layer_tensor,
+            layer_pointers,
+            slot_mapping,
+            self.kvcaches_device,
+            self.page_buffer_size,
+            from_gpu,
+            True,
+            self.kv_format.value,
+            self.kv_lora_rank,
+            self.qk_rope_head_dim,
+            0,
+        )
 
     def batched_to_gpu(self, starts: List[int], ends: List[int], **kwargs):
         """
@@ -1290,6 +1382,11 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
         slot_mapping_full = torch.cat(slot_mapping_chunks, dim=0)
 
         num_tokens = len(slot_mapping_full)
+        mem_fmt = (
+            MemoryFormat.KV_MLA_FMT
+            if self.kv_format == KVCacheFormat.MLA_KV
+            else MemoryFormat.KV_T2D
+        )
 
         chunk_offsets = []
         chunk_sizes = []
@@ -1306,7 +1403,7 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
             buffer_shape = self.get_shape(num_tokens)
             assert self.gpu_buffer_allocator is not None
             tmp_gpu_buffer_obj = self.gpu_buffer_allocator.allocate(
-                buffer_shape, self.dtype, MemoryFormat.KV_T2D
+                buffer_shape, self.dtype, mem_fmt
             )
             assert tmp_gpu_buffer_obj is not None, (
                 "Failed to allocate NPU buffer in NPUConnector"
@@ -1314,16 +1411,79 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
             assert tmp_gpu_buffer_obj.tensor is not None
 
         current_stream = torch.cuda.current_stream()
+        previous_load_event: Optional[torch.npu.Event] = None
 
         for layer_id in range(self.num_layers):
             memory_objs_layer = yield
-            if sync:
-                current_stream.wait_stream(self.load_stream)
+            if sync and previous_load_event is not None:
+                # Only wait for this retriever's previous layer. Waiting for
+                # the whole load stream can also include layers already
+                # queued by other requests, unnecessarily stalling compute.
+                current_stream.wait_event(previous_load_event)
             if layer_id > 0:
                 logger.debug(f"Finished loading layer {layer_id - 1}")
             # memobj -> gpu_buffer -> kvcaches
             with torch.cuda.stream(self.load_stream):
-                if self.use_gpu:
+                if self.kv_format == KVCacheFormat.MLA_KV:
+                    if self.use_gpu:
+                        assert tmp_gpu_buffer_obj is not None
+                        assert tmp_gpu_buffer_obj.tensor is not None
+                        for chunk_offset, chunk_size, memory_obj in zip(
+                            chunk_offsets,
+                            chunk_sizes,
+                            memory_objs_layer,
+                            strict=False,
+                        ):
+                            assert memory_obj.tensor is not None
+                            assert (
+                                memory_obj.metadata.fmt
+                                == MemoryFormat.KV_MLA_FMT
+                            )
+                            staging_flat = tmp_gpu_buffer_obj.tensor.view(-1)
+                            chunk_flat = memory_obj.tensor.view(-1)
+                            staging_key_elements = num_tokens * self.kv_lora_rank
+                            chunk_key_elements = chunk_size * self.kv_lora_rank
+                            staging_flat[
+                                chunk_offset * self.kv_lora_rank :
+                                (chunk_offset + chunk_size) * self.kv_lora_rank
+                            ].copy_(
+                                chunk_flat[:chunk_key_elements],
+                                non_blocking=True,
+                            )
+                            staging_flat[
+                                staging_key_elements
+                                + chunk_offset * self.qk_rope_head_dim :
+                                staging_key_elements
+                                + (chunk_offset + chunk_size)
+                                * self.qk_rope_head_dim
+                            ].copy_(
+                                chunk_flat[chunk_key_elements:],
+                                non_blocking=True,
+                            )
+
+                        self._transfer_mla_layer(
+                            tmp_gpu_buffer_obj.tensor,
+                            layer_id,
+                            slot_mapping_full,
+                            False,
+                        )
+                    else:
+                        for start, end, memory_obj in zip(
+                            starts, ends, memory_objs_layer, strict=False
+                        ):
+                            assert memory_obj.tensor is not None
+                            assert (
+                                memory_obj.metadata.fmt
+                                == MemoryFormat.KV_MLA_FMT
+                            )
+                            self._transfer_mla_layer(
+                                memory_obj.tensor,
+                                layer_id,
+                                slot_mapping[start:end],
+                                False,
+                            )
+
+                elif self.use_gpu:
                     cpu_tensors = []
                     for memory_obj in memory_objs_layer:
                         assert memory_obj.tensor is not None
@@ -1359,12 +1519,14 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
                             True,
                             self.vllm_two_major,
                         )
+                previous_load_event = torch.npu.Event()
+                previous_load_event.record(self.load_stream)
                 logger.debug(f"Finished loading layer {layer_id}")
         yield
 
         # synchronize the last layer
-        if sync:
-            current_stream.wait_stream(self.load_stream)
+        if sync and previous_load_event is not None:
+            current_stream.wait_event(previous_load_event)
 
         # free the buffer memory
         if self.use_gpu and tmp_gpu_buffer_obj is not None:
@@ -1425,6 +1587,11 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
         slot_mapping_full = torch.cat(slot_mapping_chunks, dim=0)
 
         num_tokens = len(slot_mapping_full)
+        mem_fmt = (
+            MemoryFormat.KV_MLA_FMT
+            if self.kv_format == KVCacheFormat.MLA_KV
+            else MemoryFormat.KV_T2D
+        )
 
         chunk_offsets = []
         chunk_sizes = []
@@ -1441,7 +1608,7 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
             buffer_shape = self.get_shape(num_tokens)
             assert self.gpu_buffer_allocator is not None
             tmp_gpu_buffer_obj = self.gpu_buffer_allocator.allocate(
-                buffer_shape, self.dtype, MemoryFormat.KV_T2D
+                buffer_shape, self.dtype, mem_fmt
             )
             assert tmp_gpu_buffer_obj is not None, (
                 "Failed to allocate NPU buffer in NPUConnector"
@@ -1456,7 +1623,39 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
             with torch.cuda.stream(self.store_stream):
                 self.store_stream.wait_stream(current_stream)
 
-                if self.use_gpu:
+                if self.kv_format == KVCacheFormat.MLA_KV:
+                    if self.use_gpu:
+                        assert tmp_gpu_buffer_obj is not None
+                        assert tmp_gpu_buffer_obj.tensor is not None
+                        cpu_tensors = []
+                        for memory_obj in memory_objs_layer:
+                            assert memory_obj.tensor is not None
+                            cpu_tensors.append(memory_obj.tensor)
+
+                        lmc_ops.batched_fused_single_layer_mla_store(
+                            cpu_tensors,
+                            tmp_gpu_buffer_obj.tensor,
+                            self.kvcaches[layer_id],
+                            slot_mapping_full,
+                            chunk_offsets,
+                            chunk_sizes,
+                        )
+                        for memory_obj in memory_objs_layer:
+                            memory_obj.metadata.fmt = MemoryFormat.KV_MLA_FMT
+                    else:
+                        for start, end, memory_obj in zip(
+                            starts, ends, memory_objs_layer, strict=False
+                        ):
+                            assert memory_obj.tensor is not None
+                            self._transfer_mla_layer(
+                                memory_obj.tensor,
+                                layer_id,
+                                slot_mapping[start:end],
+                                True,
+                            )
+                            memory_obj.metadata.fmt = MemoryFormat.KV_MLA_FMT
+
+                elif self.use_gpu:
                     cpu_tensors = []
                     for memory_obj in memory_objs_layer:
                         assert memory_obj.tensor is not None

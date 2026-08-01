@@ -352,6 +352,128 @@ void batched_fused_single_layer_kv_transfer(
   }
 }
 
+void batched_fused_single_layer_mla_store(
+    std::vector<torch::Tensor> &lmc_tensors, torch::Tensor &staging_cache,
+    std::vector<torch::Tensor> &vllm_kv_caches,
+    torch::Tensor &slot_mapping_full, std::vector<int64_t> &chunk_offsets,
+    std::vector<int64_t> &chunk_sizes) {
+  TORCH_CHECK(vllm_kv_caches.size() == 2,
+              "MLA store expects separate compressed-K and RoPE caches");
+  TORCH_CHECK(!lmc_tensors.empty(), "MLA store requires at least one chunk");
+  TORCH_CHECK(lmc_tensors.size() == chunk_offsets.size() &&
+                  lmc_tensors.size() == chunk_sizes.size(),
+              "MLA chunk tensors, offsets and sizes must have equal lengths");
+  TORCH_CHECK(staging_cache.is_contiguous(),
+              "MLA staging cache must be contiguous");
+  TORCH_CHECK(slot_mapping_full.is_contiguous(),
+              "MLA slot mapping must be contiguous");
+
+  torch::Tensor &key_cache = vllm_kv_caches[0];
+  torch::Tensor &rope_cache = vllm_kv_caches[1];
+  TORCH_CHECK(key_cache.is_contiguous() && rope_cache.is_contiguous(),
+              "MLA paged caches must be contiguous");
+  TORCH_CHECK(key_cache.scalar_type() == rope_cache.scalar_type() &&
+                  key_cache.scalar_type() == staging_cache.scalar_type(),
+              "MLA cache and staging dtypes must match");
+  TORCH_CHECK(slot_mapping_full.scalar_type() == at::ScalarType::Int ||
+                  slot_mapping_full.scalar_type() == at::ScalarType::Long,
+              "MLA slot mapping must be int32 or int64");
+
+  const int64_t num_tokens = slot_mapping_full.numel();
+  const int64_t key_hidden_dims = key_cache.size(-1);
+  const int64_t rope_hidden_dims = rope_cache.size(-1);
+  const int64_t elements_per_token = key_hidden_dims + rope_hidden_dims;
+  const int64_t chunk_size = chunk_sizes.front();
+  TORCH_CHECK(num_tokens > 0 && chunk_size > 0,
+              "MLA store requires non-empty tokens and chunks");
+  TORCH_CHECK(key_hidden_dims > 0 && rope_hidden_dims > 0,
+              "MLA hidden dimensions must be positive");
+  TORCH_CHECK(staging_cache.numel() >= num_tokens * elements_per_token,
+              "MLA staging cache is too small");
+
+  int64_t expected_offset = 0;
+  for (size_t i = 0; i < lmc_tensors.size(); ++i) {
+    TORCH_CHECK(chunk_offsets[i] == expected_offset,
+                "MLA chunks must describe a contiguous token sequence");
+    if (i + 1 < lmc_tensors.size()) {
+      TORCH_CHECK(chunk_sizes[i] == chunk_size,
+                  "All MLA chunks except the last must have equal size");
+    } else {
+      TORCH_CHECK(chunk_sizes[i] > 0 && chunk_sizes[i] <= chunk_size,
+                  "The final MLA chunk must be non-empty and no larger than "
+                  "the standard chunk size");
+    }
+    TORCH_CHECK(lmc_tensors[i].is_contiguous(),
+                "MLA CPU chunk must be contiguous");
+    TORCH_CHECK(lmc_tensors[i].scalar_type() == key_cache.scalar_type(),
+                "MLA CPU chunk dtype must match paged cache dtype");
+    TORCH_CHECK(lmc_tensors[i].numel() ==
+                    chunk_sizes[i] * elements_per_token,
+                "MLA CPU chunk has an unexpected number of elements");
+    expected_offset += chunk_sizes[i];
+  }
+  TORCH_CHECK(expected_offset == num_tokens,
+              "MLA chunk sizes must sum to the slot mapping length");
+
+  const int64_t page_buffer_size =
+      key_cache.numel() / key_hidden_dims;
+  TORCH_CHECK(rope_cache.numel() / rope_hidden_dims == page_buffer_size,
+              "MLA compressed-K and RoPE caches must have equal slot counts");
+
+  const c10::OptionalDeviceGuard device_guard(device_of(key_cache));
+  aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
+  uint8_t *staging_ptr =
+      get_kernel_ptr<uint8_t, torch::Tensor>(staging_cache);
+  uint8_t *key_ptr = get_kernel_ptr<uint8_t, torch::Tensor>(key_cache);
+  uint8_t *rope_ptr = get_kernel_ptr<uint8_t, torch::Tensor>(rope_cache);
+  uint8_t *slot_ptr =
+      get_kernel_ptr<uint8_t, torch::Tensor>(slot_mapping_full);
+  std::vector<uint8_t *> host_ptrs;
+  host_ptrs.reserve(lmc_tensors.size());
+  for (auto &tensor : lmc_tensors) {
+    host_ptrs.push_back(static_cast<uint8_t *>(tensor.data_ptr()));
+  }
+
+  const auto dtype_num =
+      vllm_ascend::get_dtype_from_torch(key_cache.scalar_type());
+  const auto slot_num =
+      vllm_ascend::get_dtype_from_torch(slot_mapping_full.scalar_type());
+  const uint32_t aiv_num =
+      static_cast<uint32_t>(std::min<int64_t>(4, num_tokens));
+  const int64_t element_size = key_cache.element_size();
+  const int64_t staging_elements = num_tokens * elements_per_token;
+
+  at_npu::native::OpCommand cmd;
+  cmd.Name("batched_fused_single_layer_mla_store");
+  cmd.SetCustomHandler([
+      dtype_num, slot_num, aiv_num, stream, staging_ptr, key_ptr, rope_ptr,
+      slot_ptr, staging_elements, page_buffer_size, num_tokens, chunk_size,
+      key_hidden_dims, rope_hidden_dims, element_size, host_ptrs, chunk_sizes
+  ]() -> int {
+    kvcache_ops::single_layer_mla_store_kernel(
+        dtype_num, slot_num, aiv_num, stream, staging_ptr, key_ptr, rope_ptr,
+        slot_ptr, staging_elements, page_buffer_size,
+        static_cast<int32_t>(num_tokens), static_cast<int32_t>(chunk_size),
+        static_cast<int32_t>(key_hidden_dims),
+        static_cast<int32_t>(rope_hidden_dims));
+
+    for (size_t i = 0; i < host_ptrs.size(); ++i) {
+      const int64_t staging_offset =
+          static_cast<int64_t>(i) * chunk_size *
+          (key_hidden_dims + rope_hidden_dims) * element_size;
+      const int64_t copy_size =
+          chunk_sizes[i] * (key_hidden_dims + rope_hidden_dims) * element_size;
+      aclError ret = aclrtMemcpyAsync(
+          host_ptrs[i], copy_size, staging_ptr + staging_offset, copy_size,
+          ACL_MEMCPY_DEVICE_TO_HOST, stream);
+      TORCH_CHECK(ret == ACL_ERROR_NONE,
+                  "MLA chunk-major D2H failed for chunk ", i, ", ret=", ret);
+    }
+    return 0;
+  });
+  cmd.Run();
+}
+
 void load_and_reshape_flash(
     torch::Tensor &key_value, // [2, num_layer, num_tokens, num_heads*head_size]
                               // must be one gpu / pinned cpu

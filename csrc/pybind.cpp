@@ -50,6 +50,16 @@ void batched_fused_single_layer_kv_transfer_wrapper(
       vllm_two_major);
 }
 
+void batched_fused_single_layer_mla_store_wrapper(
+    std::vector<torch::Tensor> &lmc_tensors, torch::Tensor &staging_cache,
+    const py::object &vllm_kv_caches_obj, torch::Tensor &slot_mapping_full,
+    std::vector<int64_t> &chunk_offsets, std::vector<int64_t> &chunk_sizes) {
+  auto vllm_kv_caches = normalize_kv_caches(vllm_kv_caches_obj);
+  batched_fused_single_layer_mla_store(
+      lmc_tensors, staging_cache, vllm_kv_caches, slot_mapping_full,
+      chunk_offsets, chunk_sizes);
+}
+
 PYBIND11_MODULE(c_ops, m) {
   m.def("get_device_ptr", [](uintptr_t ptr_addr) {
     return reinterpret_cast<uintptr_t>(
@@ -70,6 +80,8 @@ PYBIND11_MODULE(c_ops, m) {
   m.def("single_layer_kv_transfer", &single_layer_kv_transfer_wrapper);
   m.def("batched_fused_single_layer_kv_transfer",
         &batched_fused_single_layer_kv_transfer_wrapper);
+  m.def("batched_fused_single_layer_mla_store",
+        &batched_fused_single_layer_mla_store_wrapper);
   m.def("multi_layer_kv_transfer_unilateral",
         &multi_layer_kv_transfer_unilateral);
   m.def("load_and_reshape_flash", &load_and_reshape_flash);

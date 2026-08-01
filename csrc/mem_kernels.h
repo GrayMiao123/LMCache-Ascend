@@ -55,6 +55,13 @@ void single_layer_kv_transfer_kernel_v2_separate(
     const int32_t numHeads, const int32_t headDims, const int32_t numTokens,
     const int32_t blockSize, const bool page2L, const bool lmcTokensMajor);
 
+void single_layer_mla_store_kernel(
+    kvcache_ops::AscendType type, kvcache_ops::AscendType slotType,
+    uint32_t blockDim, void *stream, uint8_t *staging, uint8_t *keyCache,
+    uint8_t *ropeCache, uint8_t *slotMapping, int64_t stagingElements,
+    int64_t pageBufferSize, int32_t numTokens, int32_t chunkSize,
+    int32_t keyHiddenDims, int32_t ropeHiddenDims);
+
 void load_and_reshape_flash_kernel(
     kvcache_ops::AscendType type, kvcache_ops::AscendType slotType,
     uint32_t blockDim, void *stream, uint8_t *dstCacheTensor,
@@ -110,6 +117,12 @@ void batched_fused_single_layer_kv_transfer(
     std::vector<int64_t> &chunk_sizes, const bool direction,
     const int kvcache_format_raw, const bool token_major = false,
     const bool vllm_two_major = false);
+
+void batched_fused_single_layer_mla_store(
+    std::vector<torch::Tensor> &lmc_tensors, torch::Tensor &staging_cache,
+    std::vector<torch::Tensor> &vllm_kv_caches,
+    torch::Tensor &slot_mapping_full, std::vector<int64_t> &chunk_offsets,
+    std::vector<int64_t> &chunk_sizes);
 
 void load_and_reshape_flash(torch::Tensor &key_value, torch::Tensor &key_cache,
                             torch::Tensor &value_cache,
