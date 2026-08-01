@@ -64,7 +64,11 @@ def test_batched_layerwise_vllm_paged_connector_with_npu(use_npu):
         original_test_batched_layerwise_vllm_paged_connector_with_gpu(use_npu)
 
 
-def test_layerwise_vllm_paged_connector_with_mla(monkeypatch):
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("slot_dtype", [torch.int32, torch.int64])
+def test_layerwise_vllm_paged_connector_with_mla(
+    monkeypatch, dtype, slot_dtype
+):
     # LMCache-Ascend applies this runtime patch when imported by vLLM. Apply
     # it explicitly here because this connector-only test has no vLLM process.
     monkeypatch.setattr(
@@ -81,7 +85,6 @@ def test_layerwise_vllm_paged_connector_with_mla(monkeypatch):
     hidden_dim = kv_lora_rank + qk_rope_head_dim
     num_tokens = 300
     chunk_size = 128
-    dtype = torch.bfloat16
     device = "npu"
 
     allocator = PinMemoryAllocator(64 * 1024 * 1024)
@@ -108,7 +111,7 @@ def test_layerwise_vllm_paged_connector_with_mla(monkeypatch):
     slot_mapping = torch.tensor(
         random.sample(range(num_blocks * block_size), num_tokens),
         device=device,
-        dtype=torch.int64,
+        dtype=slot_dtype,
     )
 
     connector = VLLMPagedMemLayerwiseNPUConnector(

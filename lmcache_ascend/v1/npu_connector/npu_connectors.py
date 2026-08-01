@@ -1381,6 +1381,23 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
         # TODO(Jiayi): Optimize away this `cat`
         slot_mapping_full = torch.cat(slot_mapping_chunks, dim=0)
 
+        # ``slot_mapping_full`` is allocated on the current compute stream but
+        # consumed asynchronously by kernels enqueued on ``load_stream``.
+        # Keep its storage out of the caching allocator's reuse pool until the
+        # load stream has finished reading it. Without this, concurrent
+        # layerwise retrieves can observe another request's slot mapping and
+        # scatter KV data into the wrong request's pages.
+        slot_mapping_full.record_stream(self.load_stream)
+
+        # ``record_stream`` protects the tensor's lifetime, but does not order
+        # the producer and consumer streams. Record readiness immediately
+        # after the async cat and make the load stream wait before any kernel
+        # reads the mapping.
+        current_stream = torch.cuda.current_stream()
+        slot_mapping_ready_event = torch.npu.Event()
+        slot_mapping_ready_event.record(current_stream)
+        self.load_stream.wait_event(slot_mapping_ready_event)
+
         num_tokens = len(slot_mapping_full)
         mem_fmt = (
             MemoryFormat.KV_MLA_FMT
@@ -1410,7 +1427,6 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
             )
             assert tmp_gpu_buffer_obj.tensor is not None
 
-        current_stream = torch.cuda.current_stream()
         previous_load_event: Optional[torch.npu.Event] = None
 
         for layer_id in range(self.num_layers):
@@ -1428,6 +1444,7 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
                     if self.use_gpu:
                         assert tmp_gpu_buffer_obj is not None
                         assert tmp_gpu_buffer_obj.tensor is not None
+                        cpu_tensors = []
                         for chunk_offset, chunk_size, memory_obj in zip(
                             chunk_offsets,
                             chunk_sizes,
@@ -1439,33 +1456,15 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
                                 memory_obj.metadata.fmt
                                 == MemoryFormat.KV_MLA_FMT
                             )
-                            staging_flat = tmp_gpu_buffer_obj.tensor.view(-1)
-                            chunk_flat = memory_obj.tensor.view(-1)
-                            staging_key_elements = num_tokens * self.kv_lora_rank
-                            chunk_key_elements = chunk_size * self.kv_lora_rank
-                            staging_flat[
-                                chunk_offset * self.kv_lora_rank :
-                                (chunk_offset + chunk_size) * self.kv_lora_rank
-                            ].copy_(
-                                chunk_flat[:chunk_key_elements],
-                                non_blocking=True,
-                            )
-                            staging_flat[
-                                staging_key_elements
-                                + chunk_offset * self.qk_rope_head_dim :
-                                staging_key_elements
-                                + (chunk_offset + chunk_size)
-                                * self.qk_rope_head_dim
-                            ].copy_(
-                                chunk_flat[chunk_key_elements:],
-                                non_blocking=True,
-                            )
+                            cpu_tensors.append(memory_obj.tensor)
 
-                        self._transfer_mla_layer(
+                        lmc_ops.batched_fused_single_layer_mla_load(
+                            cpu_tensors,
                             tmp_gpu_buffer_obj.tensor,
-                            layer_id,
+                            self.kvcaches[layer_id],
                             slot_mapping_full,
-                            False,
+                            chunk_offsets,
+                            chunk_sizes,
                         )
                     else:
                         for start, end, memory_obj in zip(
