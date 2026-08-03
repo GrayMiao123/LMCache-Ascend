@@ -454,17 +454,81 @@ void batched_fused_single_layer_mla_load(
       slot_ptr, staging_elements, page_buffer_size, num_tokens, chunk_size,
       key_hidden_dims, rope_hidden_dims, element_size, host_ptrs, chunk_sizes
   ]() -> int {
-    for (size_t i = 0; i < host_ptrs.size(); ++i) {
-      const int64_t staging_offset =
-          static_cast<int64_t>(i) * chunk_size *
-          (key_hidden_dims + rope_hidden_dims) * element_size;
-      const int64_t copy_size =
-          chunk_sizes[i] * (key_hidden_dims + rope_hidden_dims) * element_size;
+    const int64_t elements_per_token = key_hidden_dims + rope_hidden_dims;
+    size_t i = 0;
+    while (i < host_ptrs.size()) {
+      const size_t group_begin = i;
+      int64_t copy_size = chunk_sizes[i] * elements_per_token * element_size;
+
+      // First preserve the cheapest case: physically adjacent chunks can be
+      // transferred as one ordinary contiguous DMA, including a short tail.
+      while (i + 1 < host_ptrs.size() &&
+             host_ptrs[i + 1] == host_ptrs[i] +
+                                     chunk_sizes[i] * elements_per_token *
+                                         element_size) {
+        ++i;
+        copy_size +=
+            chunk_sizes[i] * elements_per_token * element_size;
+      }
+      const int64_t staging_offset = static_cast<int64_t>(group_begin) *
+                                     chunk_size * elements_per_token *
+                                     element_size;
+      if (i > group_begin) {
+        aclError ret = aclrtMemcpyAsync(
+            staging_ptr + staging_offset, copy_size, host_ptrs[group_begin],
+            copy_size, ACL_MEMCPY_HOST_TO_DEVICE, stream);
+        TORCH_CHECK(ret == ACL_ERROR_NONE,
+                    "MLA contiguous H2D failed for chunk group starting at ",
+                    group_begin, ", ret=", ret);
+        ++i;
+        continue;
+      }
+
+      // LMCache layerwise storage allocates all layers of one chunk together.
+      // Consequently, equal-sized chunks from one layer commonly form a
+      // regular host stride. Gather that run directly into contiguous NPU
+      // staging with one 2D DMA, avoiding both host packing and N small H2Ds.
+      size_t run_end = group_begin + 1;
+      size_t source_pitch = 0;
+      if (run_end < host_ptrs.size() &&
+          chunk_sizes[run_end] == chunk_sizes[group_begin]) {
+        const uintptr_t first =
+            reinterpret_cast<uintptr_t>(host_ptrs[group_begin]);
+        const uintptr_t second = reinterpret_cast<uintptr_t>(host_ptrs[run_end]);
+        if (second > first) {
+          source_pitch = second - first;
+        }
+      }
+      if (source_pitch >= static_cast<size_t>(copy_size)) {
+        while (run_end < host_ptrs.size() &&
+               chunk_sizes[run_end] == chunk_sizes[group_begin] &&
+               reinterpret_cast<uintptr_t>(host_ptrs[run_end]) ==
+                   reinterpret_cast<uintptr_t>(host_ptrs[group_begin]) +
+                       (run_end - group_begin) * source_pitch) {
+          ++run_end;
+        }
+      }
+
+      const size_t run_height = run_end - group_begin;
+      if (run_height >= 2) {
+        aclError ret = aclrtMemcpy2dAsync(
+            staging_ptr + staging_offset, copy_size, host_ptrs[group_begin],
+            source_pitch, copy_size, run_height, ACL_MEMCPY_HOST_TO_DEVICE,
+            stream);
+        TORCH_CHECK(ret == ACL_ERROR_NONE,
+                    "MLA strided 2D H2D failed for chunk run starting at ",
+                    group_begin, ", height=", run_height, ", ret=", ret);
+        i = run_end;
+        continue;
+      }
+
       aclError ret = aclrtMemcpyAsync(
-          staging_ptr + staging_offset, copy_size, host_ptrs[i], copy_size,
-          ACL_MEMCPY_HOST_TO_DEVICE, stream);
+          staging_ptr + staging_offset, copy_size, host_ptrs[group_begin],
+          copy_size, ACL_MEMCPY_HOST_TO_DEVICE, stream);
       TORCH_CHECK(ret == ACL_ERROR_NONE,
-                  "MLA chunk-major H2D failed for chunk ", i, ", ret=", ret);
+                  "MLA chunk H2D failed at index ", group_begin,
+                  ", ret=", ret);
+      ++i;
     }
 
     kvcache_ops::single_layer_mla_load_kernel(
@@ -583,17 +647,80 @@ void batched_fused_single_layer_mla_store(
         static_cast<int32_t>(key_hidden_dims),
         static_cast<int32_t>(rope_hidden_dims));
 
-    for (size_t i = 0; i < host_ptrs.size(); ++i) {
+    const int64_t elements_per_token = key_hidden_dims + rope_hidden_dims;
+    size_t i = 0;
+    while (i < host_ptrs.size()) {
+      const size_t group_begin = i;
+      int64_t copy_size = chunk_sizes[i] * elements_per_token * element_size;
+
+      // Preserve the cheapest case first: adjacent host chunks need one
+      // ordinary contiguous D2H, including a short final chunk.
+      while (i + 1 < host_ptrs.size() &&
+             host_ptrs[i + 1] == host_ptrs[i] +
+                                     chunk_sizes[i] * elements_per_token *
+                                         element_size) {
+        ++i;
+        copy_size +=
+            chunk_sizes[i] * elements_per_token * element_size;
+      }
       const int64_t staging_offset =
-          static_cast<int64_t>(i) * chunk_size *
-          (key_hidden_dims + rope_hidden_dims) * element_size;
-      const int64_t copy_size =
-          chunk_sizes[i] * (key_hidden_dims + rope_hidden_dims) * element_size;
+          static_cast<int64_t>(group_begin) * chunk_size *
+          elements_per_token * element_size;
+      if (i > group_begin) {
+        aclError ret = aclrtMemcpyAsync(
+            host_ptrs[group_begin], copy_size, staging_ptr + staging_offset,
+            copy_size, ACL_MEMCPY_DEVICE_TO_HOST, stream);
+        TORCH_CHECK(ret == ACL_ERROR_NONE,
+                    "MLA contiguous D2H failed for chunk group starting at ",
+                    group_begin, ", ret=", ret);
+        ++i;
+        continue;
+      }
+
+      // Layerwise storage allocates all layers of a chunk together, making
+      // same-layer output chunks a regular host stride. Scatter contiguous
+      // staging directly into that layout with one 2D DMA.
+      size_t run_end = group_begin + 1;
+      size_t destination_pitch = 0;
+      if (run_end < host_ptrs.size() &&
+          chunk_sizes[run_end] == chunk_sizes[group_begin]) {
+        const uintptr_t first =
+            reinterpret_cast<uintptr_t>(host_ptrs[group_begin]);
+        const uintptr_t second = reinterpret_cast<uintptr_t>(host_ptrs[run_end]);
+        if (second > first) {
+          destination_pitch = second - first;
+        }
+      }
+      if (destination_pitch >= static_cast<size_t>(copy_size)) {
+        while (run_end < host_ptrs.size() &&
+               chunk_sizes[run_end] == chunk_sizes[group_begin] &&
+               reinterpret_cast<uintptr_t>(host_ptrs[run_end]) ==
+                   reinterpret_cast<uintptr_t>(host_ptrs[group_begin]) +
+                       (run_end - group_begin) * destination_pitch) {
+          ++run_end;
+        }
+      }
+
+      const size_t run_height = run_end - group_begin;
+      if (run_height >= 2) {
+        aclError ret = aclrtMemcpy2dAsync(
+            host_ptrs[group_begin], destination_pitch,
+            staging_ptr + staging_offset, copy_size, copy_size, run_height,
+            ACL_MEMCPY_DEVICE_TO_HOST, stream);
+        TORCH_CHECK(ret == ACL_ERROR_NONE,
+                    "MLA strided 2D D2H failed for chunk run starting at ",
+                    group_begin, ", height=", run_height, ", ret=", ret);
+        i = run_end;
+        continue;
+      }
+
       aclError ret = aclrtMemcpyAsync(
-          host_ptrs[i], copy_size, staging_ptr + staging_offset, copy_size,
-          ACL_MEMCPY_DEVICE_TO_HOST, stream);
+          host_ptrs[group_begin], copy_size, staging_ptr + staging_offset,
+          copy_size, ACL_MEMCPY_DEVICE_TO_HOST, stream);
       TORCH_CHECK(ret == ACL_ERROR_NONE,
-                  "MLA chunk-major D2H failed for chunk ", i, ", ret=", ret);
+                  "MLA chunk-major D2H failed for chunk group starting at ",
+                  group_begin, ", ret=", ret);
+      ++i;
     }
     return 0;
   });

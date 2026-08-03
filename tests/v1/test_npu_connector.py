@@ -170,6 +170,7 @@ def test_layerwise_vllm_paged_connector_with_mla(
         load_consumer.send(memory_objs_layer)
     next(load_consumer)
     torch.npu.synchronize()
+    connector_dst._reap_completed_load_transfers()
 
     check_paged_kv_cache_equal(
         kv_cache_src,
@@ -185,6 +186,655 @@ def test_layerwise_vllm_paged_connector_with_mla(
     for memory_objs_layer in memory_objs:
         for memory_obj in memory_objs_layer:
             memory_obj.ref_count_down()
+    assert allocator.memcheck()
+    assert connector.gpu_buffer_allocator is not None
+    assert connector.gpu_buffer_allocator.memcheck()
+    assert connector_dst.gpu_buffer_allocator is not None
+    assert connector_dst.gpu_buffer_allocator.memcheck()
+    allocator.close()
+
+
+def test_layerwise_mla_load_retains_async_cpu_memory(monkeypatch):
+    """An async H2D must own CPU chunks until its completion event fires."""
+    monkeypatch.setattr(
+        "lmcache.v1.gpu_connector.gpu_connectors."
+        "permute_kv_caches_to_contiguous",
+        ascend_permute_kv_caches_to_contiguous,
+    )
+    num_blocks = 8
+    block_size = 16
+    num_layers = 1
+    kv_lora_rank = 512
+    qk_rope_head_dim = 64
+    hidden_dim = kv_lora_rank + qk_rope_head_dim
+    num_tokens = 64
+    chunk_size = 32
+
+    allocator = PinMemoryAllocator(8 * 1024 * 1024)
+    kv_caches = generate_mla_kv_cache(
+        num_blocks=num_blocks,
+        device="npu",
+        num_layers=num_layers,
+        num_kv_heads=1,
+        kv_lora_rank=kv_lora_rank,
+        qk_rope_head_dim=qk_rope_head_dim,
+        block_size=block_size,
+        dtype=torch.bfloat16,
+    )
+    connector = VLLMPagedMemLayerwiseNPUConnector(
+        hidden_dim,
+        num_layers,
+        use_gpu=True,
+        chunk_size=chunk_size,
+        dtype=torch.bfloat16,
+        device="npu",
+        use_mla=True,
+    )
+    starts = [0, chunk_size]
+    ends = [chunk_size, num_tokens]
+    memory_objs = [
+        allocator.allocate(
+            connector.get_shape(end - start),
+            torch.bfloat16,
+            fmt=MemoryFormat.KV_MLA_FMT,
+        )
+        for start, end in zip(starts, ends, strict=True)
+    ]
+    assert all(memory_obj is not None for memory_obj in memory_objs)
+    slot_mapping = torch.arange(num_tokens, dtype=torch.int32, device="npu")
+
+    consumer = connector.batched_to_gpu(
+        starts,
+        ends,
+        kvcaches=kv_caches,
+        slot_mapping=slot_mapping,
+        sync=True,
+    )
+    next(consumer)
+    consumer.send(memory_objs)
+
+    try:
+        assert all(memory_obj.get_ref_count() == 2 for memory_obj in memory_objs)
+    finally:
+        for memory_obj in memory_objs:
+            memory_obj.ref_count_down()
+        next(consumer)
+        torch.npu.synchronize()
+        reap = getattr(connector, "_reap_completed_load_transfers", None)
+        if reap is not None:
+            reap()
+
+    assert allocator.memcheck()
+    assert connector.gpu_buffer_allocator is not None
+    assert connector.gpu_buffer_allocator.memcheck()
+    allocator.close()
+
+
+def test_layerwise_mla_load_retains_async_staging_buffer(monkeypatch):
+    """The custom NPU allocator must not reuse in-flight load staging."""
+    monkeypatch.setattr(
+        "lmcache.v1.gpu_connector.gpu_connectors."
+        "permute_kv_caches_to_contiguous",
+        ascend_permute_kv_caches_to_contiguous,
+    )
+    num_blocks = 8
+    block_size = 16
+    num_layers = 1
+    num_tokens = num_blocks * block_size
+    chunk_size = 64
+    kv_lora_rank = 512
+    qk_rope_head_dim = 64
+    hidden_dim = kv_lora_rank + qk_rope_head_dim
+    allocator = PinMemoryAllocator(8 * 1024 * 1024)
+    kv_caches = generate_mla_kv_cache(
+        num_blocks=num_blocks,
+        device="npu",
+        num_layers=num_layers,
+        num_kv_heads=1,
+        kv_lora_rank=kv_lora_rank,
+        qk_rope_head_dim=qk_rope_head_dim,
+        block_size=block_size,
+        dtype=torch.bfloat16,
+    )
+    connector = VLLMPagedMemLayerwiseNPUConnector(
+        hidden_dim,
+        num_layers,
+        use_gpu=True,
+        chunk_size=chunk_size,
+        dtype=torch.bfloat16,
+        device="npu",
+        use_mla=True,
+    )
+    starts = [0, chunk_size]
+    ends = [chunk_size, num_tokens]
+    memory_objs = [
+        allocator.allocate(
+            connector.get_shape(end - start),
+            torch.bfloat16,
+            fmt=MemoryFormat.KV_MLA_FMT,
+        )
+        for start, end in zip(starts, ends, strict=True)
+    ]
+    assert all(memory_obj is not None for memory_obj in memory_objs)
+    slot_mapping = torch.arange(num_tokens, dtype=torch.int32, device="npu")
+    consumer = connector.batched_to_gpu(
+        starts,
+        ends,
+        kvcaches=kv_caches,
+        slot_mapping=slot_mapping,
+        sync=True,
+    )
+    next(consumer)
+    consumer.send(memory_objs)
+    for memory_obj in memory_objs:
+        memory_obj.ref_count_down()
+    next(consumer)
+
+    assert connector.gpu_buffer_allocator is not None
+    replacement = connector.gpu_buffer_allocator.allocate(
+        connector.get_shape(num_tokens),
+        torch.bfloat16,
+        MemoryFormat.KV_MLA_FMT,
+    )
+    try:
+        assert replacement is None
+    finally:
+        if replacement is not None:
+            replacement.ref_count_down()
+        torch.npu.synchronize()
+        connector._reap_completed_load_transfers()
+
+    assert allocator.memcheck()
+    assert connector.gpu_buffer_allocator.memcheck()
+    allocator.close()
+
+
+def test_layerwise_mla_load_releases_ownership_on_submission_error(monkeypatch):
+    """A failed async submission must release CPU and staging ownership."""
+    monkeypatch.setattr(
+        "lmcache.v1.gpu_connector.gpu_connectors."
+        "permute_kv_caches_to_contiguous",
+        ascend_permute_kv_caches_to_contiguous,
+    )
+
+    def fail_submission(*args, **kwargs):
+        raise RuntimeError("injected MLA load submission failure")
+
+    monkeypatch.setattr(
+        lmc_ops,
+        "batched_fused_single_layer_mla_load",
+        fail_submission,
+    )
+    num_blocks = 4
+    block_size = 16
+    num_tokens = num_blocks * block_size
+    hidden_dim = 512 + 64
+    allocator = PinMemoryAllocator(8 * 1024 * 1024)
+    kv_caches = generate_mla_kv_cache(
+        num_blocks=num_blocks,
+        device="npu",
+        num_layers=1,
+        num_kv_heads=1,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        block_size=block_size,
+        dtype=torch.bfloat16,
+    )
+    connector = VLLMPagedMemLayerwiseNPUConnector(
+        hidden_dim,
+        1,
+        use_gpu=True,
+        chunk_size=32,
+        dtype=torch.bfloat16,
+        device="npu",
+        use_mla=True,
+    )
+    starts = [0, 32]
+    ends = [32, num_tokens]
+    memory_objs = [
+        allocator.allocate(
+            connector.get_shape(end - start),
+            torch.bfloat16,
+            fmt=MemoryFormat.KV_MLA_FMT,
+        )
+        for start, end in zip(starts, ends, strict=True)
+    ]
+    assert all(memory_obj is not None for memory_obj in memory_objs)
+    consumer = connector.batched_to_gpu(
+        starts,
+        ends,
+        kvcaches=kv_caches,
+        slot_mapping=torch.arange(num_tokens, dtype=torch.int32, device="npu"),
+        sync=True,
+    )
+    next(consumer)
+    with pytest.raises(RuntimeError, match="injected MLA load"):
+        consumer.send(memory_objs)
+
+    torch.npu.synchronize()
+    connector._reap_completed_load_transfers()
+    assert all(memory_obj.get_ref_count() == 1 for memory_obj in memory_objs)
+    assert connector.gpu_buffer_allocator is not None
+    assert connector.gpu_buffer_allocator.memcheck()
+
+    for memory_obj in memory_objs:
+        memory_obj.ref_count_down()
+    assert allocator.memcheck()
+    allocator.close()
+
+
+def test_layerwise_mla_load_releases_ownership_on_generator_close(monkeypatch):
+    """Cancelling a partially submitted load must not leak its ownership."""
+    monkeypatch.setattr(
+        "lmcache.v1.gpu_connector.gpu_connectors."
+        "permute_kv_caches_to_contiguous",
+        ascend_permute_kv_caches_to_contiguous,
+    )
+    num_tokens = 64
+    hidden_dim = 512 + 64
+    allocator = PinMemoryAllocator(8 * 1024 * 1024)
+    kv_caches = generate_mla_kv_cache(
+        num_blocks=4,
+        device="npu",
+        num_layers=2,
+        num_kv_heads=1,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        block_size=16,
+        dtype=torch.bfloat16,
+    )
+    connector = VLLMPagedMemLayerwiseNPUConnector(
+        hidden_dim,
+        2,
+        use_gpu=True,
+        chunk_size=32,
+        dtype=torch.bfloat16,
+        device="npu",
+        use_mla=True,
+    )
+    starts = [0, 32]
+    ends = [32, num_tokens]
+    memory_objs = [
+        allocator.allocate(
+            connector.get_shape(end - start),
+            torch.bfloat16,
+            fmt=MemoryFormat.KV_MLA_FMT,
+        )
+        for start, end in zip(starts, ends, strict=True)
+    ]
+    assert all(memory_obj is not None for memory_obj in memory_objs)
+    consumer = connector.batched_to_gpu(
+        starts,
+        ends,
+        kvcaches=kv_caches,
+        slot_mapping=torch.arange(num_tokens, dtype=torch.int32, device="npu"),
+        sync=False,
+    )
+    next(consumer)
+    consumer.send(memory_objs)
+    consumer.close()
+
+    torch.npu.synchronize()
+    connector._reap_completed_load_transfers()
+    assert all(memory_obj.get_ref_count() == 1 for memory_obj in memory_objs)
+    assert connector.gpu_buffer_allocator is not None
+    assert connector.gpu_buffer_allocator.memcheck()
+
+    for memory_obj in memory_objs:
+        memory_obj.ref_count_down()
+    assert allocator.memcheck()
+    allocator.close()
+
+
+@pytest.mark.parametrize(
+    ("request_count", "submissions_per_layer"),
+    [(1, 1), (15, 1), (16, 1), (17, 2), (31, 2), (32, 2)],
+)
+def test_layerwise_mla_load_fuses_complete_and_tail_request_groups(
+    monkeypatch,
+    request_count,
+    submissions_per_layer,
+):
+    """Complete C16 groups and the current batch tail fuse bit-exactly."""
+    monkeypatch.setattr(
+        "lmcache.v1.gpu_connector.gpu_connectors."
+        "permute_kv_caches_to_contiguous",
+        ascend_permute_kv_caches_to_contiguous,
+    )
+    original_load = lmc_ops.batched_fused_single_layer_mla_load
+    calls = []
+
+    def counted_load(*args, **kwargs):
+        calls.append(len(args[0]))
+        return original_load(*args, **kwargs)
+
+    monkeypatch.setattr(
+        lmc_ops,
+        "batched_fused_single_layer_mla_load",
+        counted_load,
+    )
+
+    num_layers = 2
+    tokens_per_request = 32
+    total_tokens = request_count * tokens_per_request
+    block_size = 16
+    hidden_dim = 512 + 64
+    kv_caches = generate_mla_kv_cache(
+        num_blocks=total_tokens // block_size,
+        device="npu",
+        num_layers=num_layers,
+        num_kv_heads=1,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        block_size=block_size,
+        dtype=torch.bfloat16,
+    )
+    for key_cache, rope_cache in kv_caches:
+        key_cache.zero_()
+        rope_cache.zero_()
+
+    connector = VLLMPagedMemLayerwiseNPUConnector(
+        hidden_dim,
+        num_layers,
+        use_gpu=True,
+        chunk_size=tokens_per_request,
+        dtype=torch.bfloat16,
+        device="npu",
+        use_mla=True,
+    )
+    required_bytes = (
+        request_count
+        * num_layers
+        * tokens_per_request
+        * hidden_dim
+        * torch.bfloat16.itemsize
+    )
+    allocator = PinMemoryAllocator(required_bytes + 16 * 1024 * 1024)
+    request_memory = []
+    consumers = []
+    for request_id in range(request_count):
+        layers = []
+        for layer_id in range(num_layers):
+            memory_obj = allocator.allocate(
+                connector.get_shape(tokens_per_request),
+                torch.bfloat16,
+                fmt=MemoryFormat.KV_MLA_FMT,
+            )
+            assert memory_obj is not None and memory_obj.tensor is not None
+            memory_obj.tensor.fill_(request_id * 4 + layer_id + 1)
+            layers.append(memory_obj)
+        request_memory.append(layers)
+        begin = request_id * tokens_per_request
+        consumer = connector.batched_to_gpu(
+            [0],
+            [tokens_per_request],
+            kvcaches=kv_caches,
+            slot_mapping=torch.arange(
+                begin,
+                begin + tokens_per_request,
+                dtype=torch.int32,
+                device="npu",
+            ),
+            sync=request_id == request_count - 1,
+        )
+        next(consumer)
+        consumers.append(consumer)
+
+    for layer_id in range(num_layers):
+        for request_id, consumer in enumerate(consumers):
+            consumer.send([request_memory[request_id][layer_id]])
+
+    assert len(calls) == num_layers * submissions_per_layer
+    for layers in request_memory:
+        for memory_obj in layers:
+            memory_obj.ref_count_down()
+    for consumer in consumers:
+        next(consumer)
+    torch.npu.synchronize()
+    connector._reap_completed_load_transfers()
+
+    for layer_id, (key_cache, rope_cache) in enumerate(kv_caches):
+        flat_key = key_cache.reshape(total_tokens, 512)
+        flat_rope = rope_cache.reshape(total_tokens, 64)
+        for request_id in range(request_count):
+            begin = request_id * tokens_per_request
+            end = begin + tokens_per_request
+            expected = request_id * 4 + layer_id + 1
+            assert torch.all(flat_key[begin:end] == expected)
+            assert torch.all(flat_rope[begin:end] == expected)
+
+    assert allocator.memcheck()
+    assert connector.gpu_buffer_allocator is not None
+    assert connector.gpu_buffer_allocator.memcheck()
+    allocator.close()
+
+
+@pytest.mark.parametrize(
+    "num_tokens", [1, 15, 16, 17, 255, 256, 257, 512, 5120, 7168]
+)
+def test_layerwise_mla_transfer_token_boundaries(monkeypatch, num_tokens):
+    """MLA load/store must remain bit-exact at tile and chunk boundaries."""
+    monkeypatch.setattr(
+        "lmcache.v1.gpu_connector.gpu_connectors."
+        "permute_kv_caches_to_contiguous",
+        ascend_permute_kv_caches_to_contiguous,
+    )
+    block_size = 16
+    num_blocks = max(1, (num_tokens + block_size - 1) // block_size)
+    num_layers = 1
+    kv_lora_rank = 512
+    qk_rope_head_dim = 64
+    hidden_dim = kv_lora_rank + qk_rope_head_dim
+    chunk_size = 128
+    allocator = PinMemoryAllocator(64 * 1024 * 1024)
+    kv_cache_src = generate_mla_kv_cache(
+        num_blocks=num_blocks,
+        device="npu",
+        num_layers=num_layers,
+        num_kv_heads=1,
+        kv_lora_rank=kv_lora_rank,
+        qk_rope_head_dim=qk_rope_head_dim,
+        block_size=block_size,
+        dtype=torch.bfloat16,
+    )
+    kv_cache_dst = generate_mla_kv_cache(
+        num_blocks=num_blocks,
+        device="npu",
+        num_layers=num_layers,
+        num_kv_heads=1,
+        kv_lora_rank=kv_lora_rank,
+        qk_rope_head_dim=qk_rope_head_dim,
+        block_size=block_size,
+        dtype=torch.bfloat16,
+    )
+    connector = VLLMPagedMemLayerwiseNPUConnector(
+        hidden_dim,
+        num_layers,
+        use_gpu=True,
+        chunk_size=chunk_size,
+        dtype=torch.bfloat16,
+        device="npu",
+        use_mla=True,
+    )
+    connector_dst = VLLMPagedMemLayerwiseNPUConnector(
+        hidden_dim,
+        num_layers,
+        use_gpu=True,
+        chunk_size=chunk_size,
+        dtype=torch.bfloat16,
+        device="npu",
+        use_mla=True,
+    )
+    starts = list(range(0, num_tokens, chunk_size))
+    ends = [min(start + chunk_size, num_tokens) for start in starts]
+    memory_objs = [
+        allocator.allocate(
+            connector.get_shape(end - start),
+            torch.bfloat16,
+            fmt=MemoryFormat.KV_MLA_FMT,
+        )
+        for start, end in zip(starts, ends, strict=True)
+    ]
+    assert all(memory_obj is not None for memory_obj in memory_objs)
+    slot_mapping = torch.arange(num_tokens, dtype=torch.int32, device="npu")
+
+    store_generator = connector.batched_from_gpu(
+        [memory_objs],
+        starts,
+        ends,
+        kvcaches=kv_cache_src,
+        slot_mapping=slot_mapping,
+        sync=True,
+    )
+    for _ in range(num_layers + 1):
+        next(store_generator)
+    load_consumer = connector_dst.batched_to_gpu(
+        starts,
+        ends,
+        kvcaches=kv_cache_dst,
+        slot_mapping=slot_mapping,
+        sync=True,
+    )
+    next(load_consumer)
+    load_consumer.send(memory_objs)
+    next(load_consumer)
+    torch.npu.synchronize()
+    connector_dst._reap_completed_load_transfers()
+
+    check_paged_kv_cache_equal(
+        kv_cache_src,
+        kv_cache_dst,
+        slot_mapping,
+        num_heads=1,
+        head_size=kv_lora_rank,
+        kv_format=3,
+        kv_lora_rank=kv_lora_rank,
+        qk_rope_head_dim=qk_rope_head_dim,
+    )
+    for memory_obj in memory_objs:
+        memory_obj.ref_count_down()
+    assert allocator.memcheck()
+    assert connector.gpu_buffer_allocator is not None
+    assert connector.gpu_buffer_allocator.memcheck()
+    assert connector_dst.gpu_buffer_allocator is not None
+    assert connector_dst.gpu_buffer_allocator.memcheck()
+    allocator.close()
+
+
+@pytest.mark.parametrize("slot_dtype", [torch.int32, torch.int64])
+def test_layerwise_mla_transfer_with_slot_holes(monkeypatch, slot_dtype):
+    """Random cross-block slots and vLLM's -1 padding must be bit-exact."""
+    monkeypatch.setattr(
+        "lmcache.v1.gpu_connector.gpu_connectors."
+        "permute_kv_caches_to_contiguous",
+        ascend_permute_kv_caches_to_contiguous,
+    )
+    num_tokens = 513
+    num_slots = 640
+    block_size = 16
+    num_blocks = num_slots // block_size
+    hidden_dim = 512 + 64
+    chunk_size = 127
+    allocator = PinMemoryAllocator(64 * 1024 * 1024)
+    kv_cache_src = generate_mla_kv_cache(
+        num_blocks=num_blocks,
+        device="npu",
+        num_layers=1,
+        num_kv_heads=1,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        block_size=block_size,
+        dtype=torch.bfloat16,
+    )
+    kv_cache_dst = generate_mla_kv_cache(
+        num_blocks=num_blocks,
+        device="npu",
+        num_layers=1,
+        num_kv_heads=1,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        block_size=block_size,
+        dtype=torch.bfloat16,
+    )
+    for key_cache, rope_cache in kv_cache_dst:
+        key_cache.zero_()
+        rope_cache.zero_()
+
+    generator = torch.Generator(device="cpu").manual_seed(20260802)
+    slot_mapping_cpu = torch.randperm(num_slots, generator=generator)[:num_tokens]
+    slot_mapping_cpu[::7] = -1
+    slot_mapping = slot_mapping_cpu.to(device="npu", dtype=slot_dtype)
+    valid_slots = slot_mapping_cpu[slot_mapping_cpu >= 0].to(
+        device="npu", dtype=torch.long
+    )
+    untouched_slots = torch.ones(num_slots, dtype=torch.bool)
+    untouched_slots[slot_mapping_cpu[slot_mapping_cpu >= 0]] = False
+    untouched_slots = torch.arange(num_slots)[untouched_slots].to(device="npu")
+
+    connector = VLLMPagedMemLayerwiseNPUConnector(
+        hidden_dim,
+        1,
+        use_gpu=True,
+        chunk_size=chunk_size,
+        dtype=torch.bfloat16,
+        device="npu",
+        use_mla=True,
+    )
+    connector_dst = VLLMPagedMemLayerwiseNPUConnector(
+        hidden_dim,
+        1,
+        use_gpu=True,
+        chunk_size=chunk_size,
+        dtype=torch.bfloat16,
+        device="npu",
+        use_mla=True,
+    )
+    starts = list(range(0, num_tokens, chunk_size))
+    ends = [min(start + chunk_size, num_tokens) for start in starts]
+    memory_objs = [
+        allocator.allocate(
+            connector.get_shape(end - start),
+            torch.bfloat16,
+            fmt=MemoryFormat.KV_MLA_FMT,
+        )
+        for start, end in zip(starts, ends, strict=True)
+    ]
+    assert all(memory_obj is not None for memory_obj in memory_objs)
+
+    store_generator = connector.batched_from_gpu(
+        [memory_objs],
+        starts,
+        ends,
+        kvcaches=kv_cache_src,
+        slot_mapping=slot_mapping,
+        sync=True,
+    )
+    for _ in range(2):
+        next(store_generator)
+    load_consumer = connector_dst.batched_to_gpu(
+        starts,
+        ends,
+        kvcaches=kv_cache_dst,
+        slot_mapping=slot_mapping,
+        sync=True,
+    )
+    next(load_consumer)
+    load_consumer.send(memory_objs)
+    next(load_consumer)
+    torch.npu.synchronize()
+    connector_dst._reap_completed_load_transfers()
+
+    src_key = kv_cache_src[0][0].reshape(num_slots, 512)
+    src_rope = kv_cache_src[0][1].reshape(num_slots, 64)
+    dst_key = kv_cache_dst[0][0].reshape(num_slots, 512)
+    dst_rope = kv_cache_dst[0][1].reshape(num_slots, 64)
+    assert torch.equal(src_key[valid_slots], dst_key[valid_slots])
+    assert torch.equal(src_rope[valid_slots], dst_rope[valid_slots])
+    assert torch.count_nonzero(dst_key[untouched_slots]) == 0
+    assert torch.count_nonzero(dst_rope[untouched_slots]) == 0
+
+    for memory_obj in memory_objs:
+        memory_obj.ref_count_down()
     assert allocator.memcheck()
     assert connector.gpu_buffer_allocator is not None
     assert connector.gpu_buffer_allocator.memcheck()

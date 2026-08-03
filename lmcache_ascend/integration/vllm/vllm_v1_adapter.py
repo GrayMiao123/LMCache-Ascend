@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
+import os
+import threading
 from typing import TYPE_CHECKING, Any, Optional
 
 # Third Party
@@ -41,14 +43,224 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
         self._wait_for_save_done = True
         self._finished_req_ids_waiting_for_save: set[str] = set()
         self._late_finished_sending: set[str] = set()
+        self._mla_prefetch_connector: Optional[Any] = None
+        self._mla_prefetched_through = -1
+        self._mla_prefetch_target = -1
+        self._mla_prefetch_condition = threading.Condition()
+        self._mla_prefetch_thread: Optional[threading.Thread] = None
+        self._mla_prefetch_error: Optional[Exception] = None
+        self._mla_prefetch_results: Optional[list[torch.Tensor]] = None
+        self._mla_prefetch_stop = False
+        self._mla_prefetch_depth = max(
+            1,
+            int(os.getenv("LMCACHE_ASCEND_MLA_PREFETCH_DEPTH", "2")),
+        )
         logger.debug("store_async: %s", self.store_async)
 
     @_lmcache_nvtx_annotate
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         self.current_layer = 0
         self._wait_for_save_done = False
-        super().start_load_kv(forward_context, **kwargs)
-        self._mark_failed_p2p_loads_for_recompute()
+        self._stop_mla_prefetch_producer()
+        if self._mla_prefetch_connector is not None:
+            # A preempted/failed forward may not reach its final layer hook.
+            # Release its deferred-wait bookkeeping before replacing the
+            # upstream retriever list; generator finalizers own data cleanup.
+            self._mla_prefetch_connector.abort_mla_layerwise_prefetch()
+        self._mla_prefetch_connector = None
+        self._mla_prefetched_through = -1
+        self._mla_prefetch_target = -1
+        self._mla_prefetch_error = None
+        self._mla_prefetch_results = None
+        self._mla_prefetch_stop = False
+
+        gpu_connector = None
+        if self.lmcache_engine is not None:
+            gpu_connector = getattr(self.lmcache_engine, "gpu_connector", None)
+        begin_prefetch = getattr(
+            gpu_connector,
+            "begin_mla_layerwise_prefetch",
+            None,
+        )
+        prefetch_enabled = (
+            self.use_layerwise
+            and not self.enable_blending
+            and forward_context.attn_metadata is not None
+            and self._mla_prefetch_depth > 1
+            and callable(begin_prefetch)
+            and begin_prefetch()
+        )
+
+        try:
+            super().start_load_kv(forward_context, **kwargs)
+            self._mark_failed_p2p_loads_for_recompute()
+
+            if not prefetch_enabled or not self.layerwise_retrievers:
+                if prefetch_enabled:
+                    gpu_connector.end_mla_layerwise_prefetch()
+                return
+
+            self._mla_prefetch_connector = gpu_connector
+            # The upstream adapter has already submitted layer 0.  A dedicated
+            # producer advances the remaining retrievers so storage lookup and
+            # H2D/scatter submission never run on the model execution thread.
+            self._mla_prefetched_through = 0
+            initial_last = min(
+                self.num_layers - 1,
+                self._mla_prefetch_depth - 1,
+            )
+            self._start_mla_prefetch_producer(initial_last)
+        except Exception:
+            self._stop_mla_prefetch_producer()
+            if prefetch_enabled:
+                # Do not leave the connector in deferred-wait mode if setup or
+                # an early storage retrieval fails.
+                gpu_connector.abort_mla_layerwise_prefetch()
+            self._mla_prefetch_connector = None
+            raise
+
+    def _start_mla_prefetch_producer(self, initial_target: int) -> None:
+        with self._mla_prefetch_condition:
+            self._mla_prefetch_target = initial_target
+        self._mla_prefetch_thread = threading.Thread(
+            target=self._run_mla_prefetch_producer,
+            name="lmcache-mla-load-producer",
+            daemon=True,
+        )
+        self._mla_prefetch_thread.start()
+        logger.debug(
+            "Started MLA background load producer with depth %d",
+            self._mla_prefetch_depth,
+        )
+
+    def _run_mla_prefetch_producer(self) -> None:
+        try:
+            connector = self._mla_prefetch_connector
+            assert connector is not None
+            prepare_thread = getattr(
+                connector,
+                "prepare_mla_load_producer_thread",
+                None,
+            )
+            if callable(prepare_thread):
+                prepare_thread()
+
+            while True:
+                with self._mla_prefetch_condition:
+                    self._mla_prefetch_condition.wait_for(
+                        lambda: self._mla_prefetch_stop
+                        or self._mla_prefetched_through
+                        < self._mla_prefetch_target
+                    )
+                    if self._mla_prefetch_stop:
+                        return
+                    next_layer = self._mla_prefetched_through + 1
+
+                for layerwise_retriever in self.layerwise_retrievers:
+                    ret_token_mask = next(layerwise_retriever)
+                    if ret_token_mask is not None:
+                        raise RuntimeError(
+                            "MLA retriever completed before layer "
+                            f"{next_layer} was submitted"
+                        )
+
+                with self._mla_prefetch_condition:
+                    self._mla_prefetched_through = next_layer
+                    self._mla_prefetch_condition.notify_all()
+
+                if next_layer == self.num_layers - 1:
+                    results = []
+                    for layerwise_retriever in self.layerwise_retrievers:
+                        ret_token_mask = next(layerwise_retriever)
+                        assert ret_token_mask is not None
+                        results.append(ret_token_mask)
+                    with self._mla_prefetch_condition:
+                        self._mla_prefetch_results = results
+                        self._mla_prefetch_condition.notify_all()
+                    return
+        except Exception as error:
+            with self._mla_prefetch_condition:
+                self._mla_prefetch_error = error
+                self._mla_prefetch_condition.notify_all()
+
+    def _request_mla_prefetch(self, target_layer: int) -> None:
+        with self._mla_prefetch_condition:
+            self._raise_mla_prefetch_error_locked()
+            self._mla_prefetch_target = max(
+                self._mla_prefetch_target,
+                target_layer,
+            )
+            self._mla_prefetch_condition.notify_all()
+
+    def _wait_for_mla_layer_submission(self, layer_id: int) -> None:
+        with self._mla_prefetch_condition:
+            self._mla_prefetch_condition.wait_for(
+                lambda: self._mla_prefetched_through >= layer_id
+                or self._mla_prefetch_error is not None
+            )
+            self._raise_mla_prefetch_error_locked()
+
+    def _wait_for_mla_prefetch_results(self) -> list[torch.Tensor]:
+        with self._mla_prefetch_condition:
+            self._mla_prefetch_condition.wait_for(
+                lambda: self._mla_prefetch_results is not None
+                or self._mla_prefetch_error is not None
+            )
+            self._raise_mla_prefetch_error_locked()
+            assert self._mla_prefetch_results is not None
+            return self._mla_prefetch_results
+
+    def _raise_mla_prefetch_error_locked(self) -> None:
+        if self._mla_prefetch_error is not None:
+            raise RuntimeError("MLA load producer failed") from (
+                self._mla_prefetch_error
+            )
+
+    def _stop_mla_prefetch_producer(self) -> None:
+        thread = self._mla_prefetch_thread
+        if thread is None:
+            return
+        with self._mla_prefetch_condition:
+            self._mla_prefetch_stop = True
+            self._mla_prefetch_condition.notify_all()
+        thread.join()
+        self._mla_prefetch_thread = None
+
+    @_lmcache_nvtx_annotate
+    def wait_for_layer_load(self, layer_name: str) -> None:
+        if self._mla_prefetch_connector is None:
+            super().wait_for_layer_load(layer_name)
+            return
+
+        layer_id = self.current_layer
+        logger.debug("Waiting for prefetched MLA layer %d", layer_id)
+        connector = self._mla_prefetch_connector
+        try:
+            self._wait_for_mla_layer_submission(layer_id)
+            connector.wait_for_mla_layer_load(layer_id)
+
+            # Sliding the bounded window is only a condition-variable signal.
+            # The model thread does not perform storage lookup or NPU submission.
+            target_layer = min(
+                self.num_layers - 1,
+                layer_id + self._mla_prefetch_depth,
+            )
+            self._request_mla_prefetch(target_layer)
+
+            if layer_id == self.num_layers - 1:
+                for ret_token_mask in self._wait_for_mla_prefetch_results():
+                    num_retrieved_tokens = ret_token_mask.sum().item()
+                    logger.info("Retrieved %d tokens", num_retrieved_tokens)
+                self._stop_mla_prefetch_producer()
+                connector.end_mla_layerwise_prefetch()
+                self._mla_prefetch_connector = None
+
+            self.current_layer += 1
+        except Exception:
+            self._stop_mla_prefetch_producer()
+            connector.abort_mla_layerwise_prefetch()
+            self._mla_prefetch_connector = None
+            raise
 
     def _mark_failed_p2p_loads_for_recompute(self) -> None:
         gpu_connector = getattr(self.lmcache_engine, "gpu_connector", None)
