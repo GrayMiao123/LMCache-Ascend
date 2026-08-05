@@ -21,9 +21,17 @@ def _import_and_patch_vllm_connector():
     return LMCacheConnectorV1
 
 
-def _make_adapter(adapter_mod, *, store_async, kv_role, lmcache_engine):
+def _make_adapter(
+    adapter_mod,
+    *,
+    store_async,
+    kv_role,
+    lmcache_engine,
+    mla_layerwise_store=False,
+):
     adapter = object.__new__(adapter_mod.LMCacheAscendConnectorV1Impl)
     adapter.store_async = store_async
+    adapter.mla_layerwise_store = mla_layerwise_store
     adapter.kv_role = kv_role
     adapter._manager = SimpleNamespace(lmcache_engine=lmcache_engine)
     return adapter
@@ -73,6 +81,27 @@ def test_ascend_adapter_drains_pending_stores_for_async_producer():
     adapter.handle_preemptions(preempted_req_ids)
 
     lmcache_engine.wait_for_pending_stores.assert_called_once_with(preempted_req_ids)
+
+
+def test_ascend_adapter_drains_pending_stores_for_layerwise_producer():
+    """Layerwise D2H completion must delay paged-block reuse as well."""
+    pytest.importorskip("lmcache")
+    pytest.importorskip("vllm")
+    adapter_mod = pytest.importorskip("lmcache_ascend.integration.vllm.vllm_v1_adapter")
+
+    lmcache_engine = MagicMock()
+    lmcache_engine.wait_for_pending_stores.return_value = {"req-1"}
+    adapter = _make_adapter(
+        adapter_mod,
+        store_async=False,
+        mla_layerwise_store=True,
+        kv_role="kv_both",
+        lmcache_engine=lmcache_engine,
+    )
+
+    adapter.handle_preemptions({"req-1"})
+
+    lmcache_engine.wait_for_pending_stores.assert_called_once_with({"req-1"})
 
 
 @pytest.mark.parametrize(

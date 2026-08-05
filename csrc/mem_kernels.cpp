@@ -7,8 +7,33 @@
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 #include <torch_npu/csrc/framework/OpCommand.h>
 #include <torch_npu/csrc/npu/Module.h>
+#include <cerrno>
+#include <cstdlib>
+#include <limits>
 
 namespace py = pybind11;
+
+namespace {
+
+int64_t get_mla_load_aiv_limit() {
+  static const int64_t limit = []() -> int64_t {
+    const char *value = std::getenv("LMCACHE_ASCEND_MLA_LOAD_AIV_NUM");
+    if (value == nullptr || *value == '\0') {
+      return std::numeric_limits<int64_t>::max();
+    }
+
+    errno = 0;
+    char *end = nullptr;
+    const long parsed = std::strtol(value, &end, 10);
+    TORCH_CHECK(errno != ERANGE && end != value && *end == '\0' && parsed > 0,
+                "LMCACHE_ASCEND_MLA_LOAD_AIV_NUM must be a positive integer, "
+                "got: ", value);
+    return static_cast<int64_t>(parsed);
+  }();
+  return limit;
+}
+
+}  // namespace
 
 /**
  * Quickly offload KV cache from vLLM paged memory to the offloading buffer
@@ -442,8 +467,10 @@ void batched_fused_single_layer_mla_load(
   const char *soc_name = aclrtGetSocName();
   auto ascendc_platform =
       platform_ascendc::PlatformAscendCManager::GetInstance(soc_name);
+  const int64_t available_aiv = ascendc_platform->GetCoreNumAiv();
+  const int64_t aiv_limit = get_mla_load_aiv_limit();
   const uint32_t aiv_num = static_cast<uint32_t>(std::min<int64_t>(
-      ascendc_platform->GetCoreNumAiv(), num_tokens));
+      std::min<int64_t>(available_aiv, num_tokens), aiv_limit));
   const int64_t element_size = key_cache.element_size();
   const int64_t staging_elements = num_tokens * elements_per_token;
 

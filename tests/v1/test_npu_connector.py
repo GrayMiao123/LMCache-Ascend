@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # ruff: noqa: E501
 # Standard
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import random
 
 # Third Party
@@ -270,6 +270,36 @@ def test_layerwise_mla_load_retains_async_cpu_memory(monkeypatch):
     allocator.close()
 
 
+@pytest.mark.parametrize(
+    ("mode", "expected_call"),
+    [("event", "wait_event"), ("stream", "wait_stream")],
+)
+def test_layerwise_mla_load_wait_mode(monkeypatch, mode, expected_call):
+    """The MLA-only switch selects the dependency without changing fences."""
+    monkeypatch.setenv("LMCACHE_ASCEND_MLA_LOAD_WAIT_MODE", mode)
+    connector = VLLMPagedMemLayerwiseNPUConnector(
+        576,
+        1,
+        use_gpu=False,
+        use_mla=True,
+        chunk_size=16,
+        dtype=torch.bfloat16,
+        device="npu",
+    )
+    current_stream = Mock()
+    connector.load_stream = Mock()
+    completion_event = Mock()
+
+    connector._wait_for_mla_load(current_stream, completion_event)
+
+    if expected_call == "wait_event":
+        current_stream.wait_event.assert_called_once_with(completion_event)
+        current_stream.wait_stream.assert_not_called()
+    else:
+        current_stream.wait_stream.assert_called_once_with(connector.load_stream)
+        current_stream.wait_event.assert_not_called()
+
+
 def test_layerwise_mla_load_retains_async_staging_buffer(monkeypatch):
     """The custom NPU allocator must not reuse in-flight load staging."""
     monkeypatch.setattr(
@@ -486,53 +516,27 @@ def test_layerwise_mla_load_releases_ownership_on_generator_close(monkeypatch):
     allocator.close()
 
 
-@pytest.mark.parametrize(
-    ("request_count", "submissions_per_layer"),
-    [(1, 1), (15, 1), (16, 1), (17, 2), (31, 2), (32, 2)],
-)
-def test_layerwise_mla_load_fuses_complete_and_tail_request_groups(
-    monkeypatch,
-    request_count,
-    submissions_per_layer,
-):
-    """Complete C16 groups and the current batch tail fuse bit-exactly."""
+def test_layerwise_mla_load_coalesces_request_events(monkeypatch):
+    """One layer-tail event must retain all non-fused request chunks."""
     monkeypatch.setattr(
         "lmcache.v1.gpu_connector.gpu_connectors."
         "permute_kv_caches_to_contiguous",
         ascend_permute_kv_caches_to_contiguous,
     )
-    original_load = lmc_ops.batched_fused_single_layer_mla_load
-    calls = []
-
-    def counted_load(*args, **kwargs):
-        calls.append(len(args[0]))
-        return original_load(*args, **kwargs)
-
-    monkeypatch.setattr(
-        lmc_ops,
-        "batched_fused_single_layer_mla_load",
-        counted_load,
-    )
-
+    request_count = 3
     num_layers = 2
-    tokens_per_request = 32
-    total_tokens = request_count * tokens_per_request
-    block_size = 16
+    tokens_per_request = 16
     hidden_dim = 512 + 64
     kv_caches = generate_mla_kv_cache(
-        num_blocks=total_tokens // block_size,
+        num_blocks=request_count,
         device="npu",
         num_layers=num_layers,
         num_kv_heads=1,
         kv_lora_rank=512,
         qk_rope_head_dim=64,
-        block_size=block_size,
+        block_size=tokens_per_request,
         dtype=torch.bfloat16,
     )
-    for key_cache, rope_cache in kv_caches:
-        key_cache.zero_()
-        rope_cache.zero_()
-
     connector = VLLMPagedMemLayerwiseNPUConnector(
         hidden_dim,
         num_layers,
@@ -542,14 +546,7 @@ def test_layerwise_mla_load_fuses_complete_and_tail_request_groups(
         device="npu",
         use_mla=True,
     )
-    required_bytes = (
-        request_count
-        * num_layers
-        * tokens_per_request
-        * hidden_dim
-        * torch.bfloat16.itemsize
-    )
-    allocator = PinMemoryAllocator(required_bytes + 16 * 1024 * 1024)
+    allocator = PinMemoryAllocator(8 * 1024 * 1024)
     request_memory = []
     consumers = []
     for request_id in range(request_count):
@@ -561,7 +558,7 @@ def test_layerwise_mla_load_fuses_complete_and_tail_request_groups(
                 fmt=MemoryFormat.KV_MLA_FMT,
             )
             assert memory_obj is not None and memory_obj.tensor is not None
-            memory_obj.tensor.fill_(request_id * 4 + layer_id + 1)
+            memory_obj.tensor.fill_(request_id * num_layers + layer_id + 1)
             layers.append(memory_obj)
         request_memory.append(layers)
         begin = request_id * tokens_per_request
@@ -580,11 +577,30 @@ def test_layerwise_mla_load_fuses_complete_and_tail_request_groups(
         next(consumer)
         consumers.append(consumer)
 
+    tail_fences = []
+    original_tail_fence = connector._record_load_tail_fence
+
+    def counted_tail_fence(memory_objs=None):
+        event = original_tail_fence(memory_objs)
+        tail_fences.append(event)
+        return event
+
+    monkeypatch.setattr(
+        connector,
+        "_record_load_tail_fence",
+        counted_tail_fence,
+    )
+
     for layer_id in range(num_layers):
         for request_id, consumer in enumerate(consumers):
             consumer.send([request_memory[request_id][layer_id]])
+        assert len(tail_fences) == layer_id + 1
+        with connector._pending_load_transfers_lock:
+            event, retained = connector._pending_load_transfers[-1]
+            assert event is tail_fences[-1]
+            assert len(retained) == request_count
+            assert not connector._unfenced_load_memory_objs
 
-    assert len(calls) == num_layers * submissions_per_layer
     for layers in request_memory:
         for memory_obj in layers:
             memory_obj.ref_count_down()
@@ -594,12 +610,12 @@ def test_layerwise_mla_load_fuses_complete_and_tail_request_groups(
     connector._reap_completed_load_transfers()
 
     for layer_id, (key_cache, rope_cache) in enumerate(kv_caches):
-        flat_key = key_cache.reshape(total_tokens, 512)
-        flat_rope = rope_cache.reshape(total_tokens, 64)
+        flat_key = key_cache.reshape(request_count * tokens_per_request, 512)
+        flat_rope = rope_cache.reshape(request_count * tokens_per_request, 64)
         for request_id in range(request_count):
             begin = request_id * tokens_per_request
             end = begin + tokens_per_request
-            expected = request_id * 4 + layer_id + 1
+            expected = request_id * num_layers + layer_id + 1
             assert torch.all(flat_key[begin:end] == expected)
             assert torch.all(flat_rope[begin:end] == expected)
 
@@ -845,8 +861,9 @@ def test_layerwise_mla_transfer_with_slot_holes(monkeypatch, slot_dtype):
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("slot_dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("defer_completion", [False, True])
 def test_layerwise_mla_store_matches_bulk_store(
-    monkeypatch, dtype, slot_dtype
+    monkeypatch, dtype, slot_dtype, defer_completion
 ):
     """Layerwise MLA D2H must match the known bulk MLA layout exactly."""
     # LMCache-Ascend applies this runtime patch when imported by vLLM. Apply
@@ -947,9 +964,20 @@ def test_layerwise_mla_store_matches_bulk_store(
         kvcaches=kv_cache_src,
         slot_mapping=slot_mapping,
         sync=True,
+        defer_completion=defer_completion,
     )
-    for _ in range(num_layers + 1):
-        next(store_generator)
+    completion_event = None
+    for _ in range(num_layers):
+        completion_event = next(store_generator)
+    final_value = next(store_generator)
+    if defer_completion:
+        assert completion_event is not None
+        completion_event.synchronize()
+        assert final_value is not None
+        final_value.ref_count_down()
+        store_generator.close()
+    else:
+        assert final_value is None
     torch.npu.synchronize()
 
     for layer_id in range(num_layers):

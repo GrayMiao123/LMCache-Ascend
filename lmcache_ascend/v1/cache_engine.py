@@ -5,7 +5,18 @@ LMCacheEngine for Ascend NPU.
 """
 
 # Standard
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Union
+from dataclasses import dataclass
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Generator,
+    Iterable,
+    List,
+    Optional,
+    Tuple,
+    Union,
+)
 import queue
 import threading
 import time
@@ -21,6 +32,7 @@ from lmcache.utils import (
 from lmcache.v1.cache_engine import LMCacheEngine
 from lmcache.v1.config import LMCacheEngineConfig
 from lmcache.v1.gpu_connector.gpu_connectors import GPUConnectorInterface
+from lmcache.v1.gpu_connector.utils import assert_layerwise_gpu_connector
 from lmcache.v1.memory_management import MemoryObj, MemoryObjMetadata, TensorMemoryObj
 from lmcache.v1.metadata import LMCacheMetadata
 from lmcache.v1.token_database import TokenDatabase
@@ -31,15 +43,32 @@ logger = init_logger(__name__)
 ProcessedChunk = Tuple[CacheEngineKey, MemoryObj, int, int]
 
 
+@dataclass
+class LayerwiseStoreWork:
+    """A request-scoped Layerwise Store completion task."""
+
+    req_id: str
+    completion_event: Any
+    keys: List[List[CacheEngineKey]]
+    memory_objs: List[List[MemoryObj]]
+    cache_events: List[CacheStoreEvent]
+    monitor_req_id: Any
+    num_stored_tokens: int
+    total_tokens: int
+    total_kv_size: int
+    started_at: float
+    staging_obj: Optional[MemoryObj]
+
+
 class ThreadSafeEventList:
     """queue.Queue-backed, list-compatible thread-safe buffer for
     ``CacheStoreEvent`` objects.
 
     Upstream ``LMCacheEngine`` treats ``self.kv_events`` as a list that
     callers ``.append(...)`` to and ``get_kv_events`` snapshots-and-resets.
-    When ``store_async`` is active, appends happen on the background
-    worker thread while drains happen on the main thread — a data race
-    on a plain ``list``.  This wrapper funnels all appends through a
+    When asynchronous Store completion is active, appends happen on the
+    background worker thread while drains happen on the main thread — a data
+    race on a plain ``list``. This wrapper funnels all appends through a
     ``queue.Queue`` so we inherit its producer/consumer thread safety,
     while preserving ``.append(...)`` / truthiness semantics that
     upstream code paths rely on.
@@ -88,8 +117,18 @@ class AscendLMCacheEngine(LMCacheEngine):
             broadcast_object_fn,
         )
         self.is_store_async = self.config.store_async
+        # Layerwise Store also needs request-level completion tracking once its
+        # per-layer D2H copies stop synchronizing the model thread. Keep this
+        # Ascend optimization MLA-specific; ordinary KV Layerwise Store retains
+        # the upstream implementation and lifecycle.
+        self._mla_layerwise_store_enabled = (
+            self.config.use_layerwise and self.metadata.use_mla
+        )
+        self._async_store_enabled = (
+            self.is_store_async or self._mla_layerwise_store_enabled
+        )
         self._store_queue_maxsize = max(0, int(self.config.store_async_max_queue_size))
-        if self.is_store_async:
+        if self._async_store_enabled:
             self._store_queue: Optional[queue.Queue] = None
             self._store_worker_thread: Optional[threading.Thread] = None
             self._store_lock = threading.Lock()
@@ -115,7 +154,7 @@ class AscendLMCacheEngine(LMCacheEngine):
             "broadcast_shard_size", None
         )
 
-        if self.kv_events_enabled and self.is_store_async:
+        if self.kv_events_enabled and self._async_store_enabled:
             self.kv_events = ThreadSafeEventList()
 
     def _ensure_store_worker(self) -> None:
@@ -131,12 +170,13 @@ class AscendLMCacheEngine(LMCacheEngine):
 
     def post_init(self, **kwargs) -> None:
         super().post_init(**kwargs)
-        if self.is_store_async:
+        if self._async_store_enabled:
             self._device_id = torch.npu.current_device()
             self._ensure_store_worker()
             queue_mode = "unbounded" if self._store_queue_maxsize == 0 else "bounded"
             logger.info(
-                "Ascend async store queue initialized: mode=%s maxsize=%d",
+                "Ascend async store queue initialized: kind=%s mode=%s maxsize=%d",
+                "bulk" if self.is_store_async else "layerwise-completion",
                 queue_mode,
                 self._store_queue_maxsize,
             )
@@ -726,7 +766,7 @@ class AscendLMCacheEngine(LMCacheEngine):
         return ret_mask
 
     def _store_worker_loop(self) -> None:
-        if not self.is_store_async:
+        if not self._async_store_enabled:
             return
         if self._device_id is not None:
             torch.npu.set_device(self._device_id)
@@ -736,19 +776,30 @@ class AscendLMCacheEngine(LMCacheEngine):
                 self._store_queue.task_done()
                 break
 
-            (
-                req_id,
-                tokens,
-                hashes,
-                offsets,
-                mask,
-                num_to_store_tokens,
-                kwargs,
-            ) = work
+            is_layerwise_work = isinstance(work, LayerwiseStoreWork)
+            req_id = work.req_id if is_layerwise_work else work[0]
             try:
-                self._run_store_pipeline(
-                    req_id, tokens, hashes, offsets, mask, num_to_store_tokens, kwargs
-                )
+                if is_layerwise_work:
+                    self._complete_layerwise_store(work)
+                else:
+                    (
+                        _,
+                        tokens,
+                        hashes,
+                        offsets,
+                        mask,
+                        num_to_store_tokens,
+                        kwargs,
+                    ) = work
+                    self._run_store_pipeline(
+                        req_id,
+                        tokens,
+                        hashes,
+                        offsets,
+                        mask,
+                        num_to_store_tokens,
+                        kwargs,
+                    )
             except Exception:
                 logger.exception("Background store failed for req %s", req_id)
             finally:
@@ -765,6 +816,72 @@ class AscendLMCacheEngine(LMCacheEngine):
                     )
                     self._store_cv.notify_all()
                 self._store_queue.task_done()
+
+    def _complete_layerwise_store(self, work: LayerwiseStoreWork) -> None:
+        """Publish one request after its final Layerwise D2H event completes."""
+        completed_layers = 0
+        try:
+            work.completion_event.synchronize()
+            with self._engine_state_lock:
+                for layer_keys, layer_memory_objs in zip(
+                    work.keys, work.memory_objs, strict=False
+                ):
+                    self.storage_manager.batched_put(
+                        layer_keys,
+                        layer_memory_objs,
+                        location=self.store_location,
+                    )
+                    completed_layers += 1
+            for cache_event in work.cache_events:
+                self.kv_events.append(cache_event)
+            self.stats_monitor.on_store_finished(
+                work.monitor_req_id,
+                work.num_stored_tokens,
+            )
+            elapsed = time.perf_counter() - work.started_at
+            logger.info(
+                "[req_id=%s] Layerwise Store completed asynchronously: "
+                "%d out of %d tokens, size %.4f GB, cost %.4f ms, "
+                "throughput %.4f GB/s",
+                work.req_id,
+                work.num_stored_tokens,
+                work.total_tokens,
+                work.total_kv_size / 1024**3,
+                elapsed * 1000,
+                work.total_kv_size / elapsed / 1024**3 if elapsed > 0 else 0,
+            )
+        except Exception:
+            # batched_put consumes the MemoryObj reference. Only release layers
+            # which were not handed to the storage manager before the failure.
+            for layer_memory_objs in work.memory_objs[completed_layers:]:
+                for memory_obj in layer_memory_objs:
+                    memory_obj.ref_count_down()
+            raise
+        finally:
+            if work.staging_obj is not None:
+                work.staging_obj.ref_count_down()
+
+    def _enqueue_layerwise_store(self, work: LayerwiseStoreWork) -> None:
+        """Queue a submitted Layerwise Store and mark its request pending."""
+        self._ensure_store_worker()
+        with self._store_lock:
+            self._pending_store_reqs[work.req_id] = (
+                self._pending_store_reqs.get(work.req_id, 0) + 1
+            )
+
+        enqueued = False
+        try:
+            self._store_queue.put(work)
+            enqueued = True
+        finally:
+            if not enqueued:
+                with self._store_lock:
+                    count = self._pending_store_reqs.get(work.req_id, 1) - 1
+                    if count <= 0:
+                        self._pending_store_reqs.pop(work.req_id, None)
+                    else:
+                        self._pending_store_reqs[work.req_id] = count
+                    self._store_cv.notify_all()
 
     @torch.inference_mode()
     def _run_store_pipeline(
@@ -944,7 +1061,7 @@ class AscendLMCacheEngine(LMCacheEngine):
         )
 
     def get_finished_stores(self, finished_req_ids: set) -> set:
-        if not self.is_store_async:
+        if not self._async_store_enabled:
             return None
         result: set = set()
         with self._store_lock:
@@ -978,7 +1095,7 @@ class AscendLMCacheEngine(LMCacheEngine):
         overwrite their freed KV blocks.  If one of those ids still has a
         background store reading paged KV, drain it here to avoid store-after-free.
         """
-        if not self.is_store_async:
+        if not self._async_store_enabled:
             return set()
 
         req_id_set = set(req_ids)
@@ -1019,7 +1136,7 @@ class AscendLMCacheEngine(LMCacheEngine):
 
     def get_kv_events(self) -> Iterable[CacheStoreEvent]:
         if self.kv_events_enabled and self.kv_events:
-            if self.is_store_async:
+            if self._async_store_enabled:
                 return self.kv_events.drain()
             events = list(self.kv_events)
             self.kv_events.clear()
@@ -1051,6 +1168,187 @@ class AscendLMCacheEngine(LMCacheEngine):
     def lookup_unpin(self, lookup_id: str) -> None:
         with self._engine_state_lock:
             super().lookup_unpin(lookup_id)
+
+    @torch.inference_mode()
+    def store_layer(
+        self,
+        tokens: Union[torch.Tensor, List[int]],
+        mask: Optional[torch.Tensor] = None,
+        **kwargs: Any,
+    ) -> Generator[None, None, None]:
+        """Submit Layerwise D2H copies without blocking the model thread.
+
+        The connector records one completion event after every layer. This
+        generator advances the device-side pipeline from the attention hooks,
+        then hands the final request event and all CPU objects to the common
+        store worker. The worker publishes the objects only after the event is
+        complete, so cache readers cannot observe partially written KV data.
+        """
+        if not self._mla_layerwise_store_enabled:
+            yield from super().store_layer(tokens, mask=mask, **kwargs)
+            return
+
+        if not self.is_healthy():
+            logger.warning("LMCache is unhealthy, skipping store_layer operation")
+            for _ in range(self.num_layers + 1):
+                yield
+            return
+
+        assert self.storage_manager is not None
+        assert self.gpu_connector is not None
+        assert_layerwise_gpu_connector(self.gpu_connector)
+
+        req_id = self._get_req_id(kwargs)
+        num_to_store_tokens = (
+            int(torch.sum(mask).item()) if mask is not None else len(tokens)
+        )
+        self._log_kvcache_for_check(
+            operation="Layerwise store",
+            kwargs=kwargs,
+            token_count=num_to_store_tokens,
+            require_req_id=True,
+        )
+        if self.is_frozen():
+            logger.debug(
+                "Freeze mode enabled, skipping store_layer for %d tokens",
+                num_to_store_tokens,
+            )
+            for _ in range(self.num_layers + 1):
+                yield
+            return
+
+        monitor_req_id = self.stats_monitor.on_store_request(num_to_store_tokens)
+
+        starts: List[int] = []
+        ends: List[int] = []
+        keys_by_chunk: List[List[CacheEngineKey]] = []
+        memory_objs_by_chunk: List[List[MemoryObj]] = []
+        cache_events: List[CacheStoreEvent] = []
+        total_stored_tokens = 0
+        previous_key = 0
+        request_configs = kwargs.get("request_configs")
+        if request_configs:
+            assert isinstance(request_configs, dict)
+
+        for start, end, key in self.token_database.process_tokens(
+            tokens=tokens,
+            mask=mask,
+            request_configs=request_configs,
+        ):
+            assert isinstance(key, CacheEngineKey)
+            layer_keys = key.split_layers(self.num_layers)
+            if self.storage_manager.contains(
+                layer_keys[0], self.retrieve_locations
+            ):
+                continue
+
+            num_tokens = end - start
+            layer_memory_objs = self.storage_manager.batched_allocate(
+                self.gpu_connector.get_shape(num_tokens),
+                self.metadata.kv_dtype,
+                batch_size=self.num_layers,
+                fmt=self.fmt,
+                busy_loop=self.config.get_extra_config_value(
+                    "force_store_wait", False
+                ),
+            )
+            if layer_memory_objs is None:
+                logger.warning(
+                    "Local CPU memory under pressure; stopping Layerwise Store "
+                    "after %d chunks",
+                    len(memory_objs_by_chunk),
+                )
+                break
+
+            starts.append(start)
+            ends.append(end)
+            keys_by_chunk.append(layer_keys)
+            memory_objs_by_chunk.append(layer_memory_objs)
+            total_stored_tokens += num_tokens
+
+            if self.kv_events_enabled:
+                cache_event = CacheStoreEvent(
+                    block_hashes=[key.chunk_hash],
+                    parent_block_hash=None if start == 0 else previous_key,
+                    token_ids=convert_tokens_to_list(tokens, start, end),
+                    block_size=num_tokens,
+                    lora_id=None,
+                    medium=tokens.device if isinstance(tokens, torch.Tensor) else "cpu",
+                    lora_name=None,
+                )
+                cache_events.append(cache_event)
+                previous_key = key.chunk_hash
+
+        if not keys_by_chunk:
+            self.stats_monitor.on_store_finished(monitor_req_id, 0)
+            for _ in range(self.num_layers + 1):
+                yield
+            return
+
+        memory_objs = [
+            list(layer) for layer in zip(*memory_objs_by_chunk, strict=False)
+        ]
+        keys = [list(layer) for layer in zip(*keys_by_chunk, strict=False)]
+        total_kv_size = sum(
+            memory_obj.get_size()
+            for layer_memory_objs in memory_objs
+            for memory_obj in layer_memory_objs
+        )
+        started_at = time.perf_counter()
+        connector_generator = self.gpu_connector.batched_from_gpu(
+            memory_objs,
+            starts,
+            ends,
+            defer_completion=True,
+            **kwargs,
+        )
+        staging_obj: Optional[MemoryObj] = None
+        final_event: Optional[Any] = None
+        enqueued = False
+        try:
+            final_event = next(connector_generator)
+            for layer_id in range(self.num_layers):
+                yield
+                if layer_id + 1 < self.num_layers:
+                    final_event = next(connector_generator)
+                else:
+                    staging_obj = next(connector_generator)
+
+            # The connector transferred staging ownership at its final yield.
+            # Close the exhausted protocol explicitly instead of relying on GC.
+            connector_generator.close()
+            assert final_event is not None
+
+            work = LayerwiseStoreWork(
+                req_id=req_id,
+                completion_event=final_event,
+                keys=keys,
+                memory_objs=memory_objs,
+                cache_events=cache_events,
+                monitor_req_id=monitor_req_id,
+                num_stored_tokens=total_stored_tokens,
+                total_tokens=len(tokens),
+                total_kv_size=total_kv_size,
+                started_at=started_at,
+                staging_obj=staging_obj,
+            )
+            self._enqueue_layerwise_store(work)
+            enqueued = True
+            staging_obj = None
+            yield
+        finally:
+            if not enqueued:
+                # Generator cancellation and submission failures are rare slow
+                # paths. Drain already-submitted D2H work before releasing CPU
+                # destinations or reusable NPU staging storage.
+                connector_generator.close()
+                if final_event is not None:
+                    final_event.synchronize()
+                for layer_memory_objs in memory_objs:
+                    for memory_obj in layer_memory_objs:
+                        memory_obj.ref_count_down()
+                if staging_obj is not None:
+                    staging_obj.ref_count_down()
 
     @torch.inference_mode()
     def store(
@@ -1163,7 +1461,7 @@ class AscendLMCacheEngine(LMCacheEngine):
         """Stop the bg worker gracefully, then close the base engine."""
         # Push poison pill first so any in-flight work drains before
         # ``storage_manager.close()`` runs inside ``super().close()``.
-        if self._store_queue is not None:
+        if getattr(self, "_store_queue", None) is not None:
             try:
                 # Bounded queues can be full here; avoid blocking forever
                 # while still preferring graceful drain.

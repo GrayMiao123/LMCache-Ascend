@@ -30,54 +30,6 @@ logger = init_logger(__name__)
 
 _IS_310P = None
 
-# A complete C16 group amortizes Python/C++ dispatch and MLA scatter launch
-# overhead while allowing its H2D to overlap retrieval of the next C16 group.
-_MLA_LOAD_FUSION_GROUP_SIZE = 16
-
-
-class _MLALoadRequestContext:
-    def __init__(
-        self,
-        slot_mapping: torch.Tensor,
-        chunk_sizes: List[int],
-        kvcaches: Any,
-    ) -> None:
-        self.slot_mapping = slot_mapping
-        self.chunk_sizes = chunk_sizes
-        self.num_tokens = len(slot_mapping)
-        self.kvcaches = kvcaches
-        self.group: Optional[_MLALoadFusionGroup] = None
-        self.finished = False
-
-
-class _MLALoadSubmission:
-    def __init__(
-        self,
-        context: _MLALoadRequestContext,
-        layer_id: int,
-        memory_objs: List[MemoryObj],
-    ) -> None:
-        self.context = context
-        self.layer_id = layer_id
-        self.memory_objs = memory_objs
-        self.event: Optional[Any] = None
-
-
-class _MLALoadFusionGroup:
-    def __init__(
-        self,
-        members: List[_MLALoadRequestContext],
-        staging: MemoryObj,
-        slot_mapping: torch.Tensor,
-    ) -> None:
-        self.members = members
-        self.staging: Optional[MemoryObj] = staging
-        self.slot_mapping = slot_mapping
-        self.pending: List[_MLALoadSubmission] = []
-        self.last_event: Optional[Any] = None
-        self.finished_members = 0
-        self.failed = False
-
 
 def is_310p():
     global _IS_310P
@@ -1215,81 +1167,59 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
         self.kv_format: KVCacheFormat = KVCacheFormat.UNDEFINED
 
         self.use_mla = kwargs.get("use_mla", False)
+        # Ordinary KV Layerwise can optionally use a per-layer completion
+        # event.  Keep the historical stream wait as the default; this knob
+        # is intentionally independent from the MLA wait-mode knob.
+        self._non_mla_load_wait_mode = os.getenv(
+            "LMCACHE_ASCEND_KV_LOAD_WAIT_MODE", "stream"
+        ).strip().lower()
+        if self._non_mla_load_wait_mode not in ("event", "stream"):
+            raise ValueError(
+                "LMCACHE_ASCEND_KV_LOAD_WAIT_MODE must be 'event' or 'stream', "
+                f"got: {self._non_mla_load_wait_mode!r}"
+            )
+        logger.info(
+            "ordinary KV layerwise load wait mode: %s",
+            self._non_mla_load_wait_mode,
+        )
+        self._mla_load_wait_mode = "event"
+        if self.use_mla:
+            self._mla_load_wait_mode = os.getenv(
+                "LMCACHE_ASCEND_MLA_LOAD_WAIT_MODE",
+                "event",
+            ).strip().lower()
+            if self._mla_load_wait_mode not in ("event", "stream"):
+                raise ValueError(
+                    "LMCACHE_ASCEND_MLA_LOAD_WAIT_MODE must be 'event' or "
+                    f"'stream', got: {self._mla_load_wait_mode!r}"
+                )
+            logger.info(
+                "MLA layerwise load wait mode: %s",
+                self._mla_load_wait_mode,
+            )
         self.kv_cache_pointers_on_gpu: dict[int, torch.Tensor] = {}
         self.kvcaches_device: Optional[torch.device] = None
         self.page_buffer_size = 0
         self.kv_lora_rank = 0
         self.qk_rope_head_dim = 0
         self._pending_load_transfers: List[tuple[Any, List[MemoryObj]]] = []
+        # In the non-fused MLA path, requests in one layer are submitted to
+        # the same load stream and ``sync=True`` marks the batch tail.  Keep
+        # the earlier requests alive here so one tail event can fence the
+        # whole layer instead of creating one event per request and layer.
+        self._unfenced_load_memory_objs: List[MemoryObj] = []
         self._pending_load_transfers_lock = threading.Lock()
-        self._mla_unassigned_loads: List[_MLALoadSubmission] = []
-        self._mla_load_fusion_lock = threading.Lock()
-        self._mla_layer_load_events: dict[int, Any] = {}
-        self._mla_layer_load_events_lock = threading.Lock()
-        self._defer_mla_compute_wait = False
-        self._fuse_mla_layerwise_requests = (
-            os.getenv("LMCACHE_ASCEND_FUSE_LAYERWISE_REQUESTS", "1") == "1"
-        )
 
-    def begin_mla_layerwise_prefetch(self) -> bool:
-        """Let the vLLM adapter schedule loads ahead of compute waits.
-
-        The adapter owns the layer window while this mode is active.  The load
-        stream only preserves H2D/scatter ordering; the compute stream waits on
-        the precise event for the layer it is about to consume.
-        """
-        if not self.use_mla or not self.use_gpu:
-            return False
-        with self._mla_layer_load_events_lock:
-            if self._defer_mla_compute_wait or self._mla_layer_load_events:
-                raise RuntimeError(
-                    "Previous MLA layerwise prefetch state was not released"
-                )
-            self._defer_mla_compute_wait = True
-        return True
-
-    def prepare_mla_load_producer_thread(self) -> None:
-        """Bind the background load producer to this connector's NPU."""
-        if self.kvcaches_device is None:
-            raise RuntimeError("MLA KV cache device has not been initialized")
-        torch.npu.set_device(self.kvcaches_device)
-
-    def _record_mla_layer_load_event(self, layer_id: int, event: Any) -> None:
-        if not self._defer_mla_compute_wait:
-            return
-        # Every MLA load is submitted to the same load stream.  The latest
-        # event for a layer therefore covers every earlier request/group for
-        # that layer, including a complete fusion group and its partial tail.
-        with self._mla_layer_load_events_lock:
-            self._mla_layer_load_events[layer_id] = event
-
-    def wait_for_mla_layer_load(self, layer_id: int) -> None:
-        """Order current compute behind exactly one prefetched MLA layer."""
-        with self._mla_layer_load_events_lock:
-            event = self._mla_layer_load_events.pop(layer_id, None)
-        if event is None:
-            raise RuntimeError(
-                f"MLA layer {layer_id} was not submitted before its compute wait"
-            )
-        torch.cuda.current_stream().wait_event(event)
-
-    def end_mla_layerwise_prefetch(self) -> None:
-        """Leave adapter-managed prefetch mode after the final layer wait."""
-        with self._mla_layer_load_events_lock:
-            pending_layers = sorted(self._mla_layer_load_events)
-            self._mla_layer_load_events.clear()
-            self._defer_mla_compute_wait = False
-        if pending_layers:
-            raise RuntimeError(
-                "Unconsumed MLA layerwise prefetch events for layers "
-                f"{pending_layers}"
-            )
-
-    def abort_mla_layerwise_prefetch(self) -> None:
-        """Reset deferred-wait state after an exception aborts a forward."""
-        with self._mla_layer_load_events_lock:
-            self._mla_layer_load_events.clear()
-            self._defer_mla_compute_wait = False
+    def _wait_for_mla_load(
+        self,
+        current_stream: Any,
+        completion_event: Any,
+    ) -> None:
+        """Insert the selected MLA load dependency on the compute stream."""
+        if self._mla_load_wait_mode == "stream":
+            current_stream.wait_stream(self.load_stream)
+        else:
+            current_stream.wait_event(completion_event)
 
     def _track_load_memory_objs(
         self,
@@ -1299,6 +1229,30 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
         """Keep CPU chunks alive until the load stream has consumed them."""
         with self._pending_load_transfers_lock:
             self._pending_load_transfers.append((event, memory_objs))
+
+    def _defer_load_memory_objs_until_tail(
+        self,
+        memory_objs: List[MemoryObj],
+    ) -> None:
+        """Retain an MLA request until the layer-tail submission is fenced."""
+        with self._pending_load_transfers_lock:
+            self._unfenced_load_memory_objs.extend(memory_objs)
+
+    def _record_load_tail_fence(
+        self,
+        memory_objs: Optional[List[MemoryObj]] = None,
+    ) -> Any:
+        """Fence all unfenced loads with one event on the shared load stream."""
+        event = torch.npu.Event()
+        event.record(self.load_stream)
+        with self._pending_load_transfers_lock:
+            retained = self._unfenced_load_memory_objs
+            self._unfenced_load_memory_objs = []
+            if memory_objs:
+                retained.extend(memory_objs)
+            if retained:
+                self._pending_load_transfers.append((event, retained))
+        return event
 
     def _reap_completed_load_transfers(self) -> None:
         """Release CPU chunks whose asynchronous H2D has completed."""
@@ -1342,192 +1296,6 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
             oldest_event.synchronize()
             self._reap_completed_load_transfers()
 
-    def _create_mla_load_group(
-        self,
-        members: List[_MLALoadRequestContext],
-    ) -> _MLALoadFusionGroup:
-        """Create one reusable staging allocation for a stable request group."""
-        total_tokens = sum(member.num_tokens for member in members)
-        staging = self._allocate_load_staging(
-            self.get_shape(total_tokens),
-            MemoryFormat.KV_MLA_FMT,
-        )
-        assert staging is not None and staging.tensor is not None, (
-            "Failed to allocate fused MLA NPU staging buffer"
-        )
-
-        # The per-request mappings are produced on the compute stream.  Build
-        # the group mapping once, keep it alive for all layers, then establish
-        # its producer -> load-stream dependency explicitly.
-        slot_mapping = torch.cat([member.slot_mapping for member in members])
-        slot_mapping.record_stream(self.load_stream)
-        mapping_ready = torch.npu.Event()
-        mapping_ready.record(torch.cuda.current_stream())
-        self.load_stream.wait_event(mapping_ready)
-
-        group = _MLALoadFusionGroup(members, staging, slot_mapping)
-        for member in members:
-            member.group = group
-        return group
-
-    def _submit_mla_load_group(
-        self,
-        group: _MLALoadFusionGroup,
-    ) -> None:
-        """Submit one layer for a complete stable request group."""
-        assert group.staging is not None and group.staging.tensor is not None
-        assert len(group.pending) == len(group.members)
-
-        by_context = {id(item.context): item for item in group.pending}
-        submissions = [by_context[id(member)] for member in group.members]
-        layer_id = submissions[0].layer_id
-        assert all(item.layer_id == layer_id for item in submissions)
-
-        cpu_tensors = []
-        chunk_sizes = []
-        chunk_offsets = []
-        current_offset = 0
-        for submission in submissions:
-            assert len(submission.memory_objs) == len(
-                submission.context.chunk_sizes
-            )
-            for memory_obj, chunk_size in zip(
-                submission.memory_objs,
-                submission.context.chunk_sizes,
-                strict=True,
-            ):
-                assert memory_obj.tensor is not None
-                assert memory_obj.metadata.fmt == MemoryFormat.KV_MLA_FMT
-                cpu_tensors.append(memory_obj.tensor)
-                chunk_sizes.append(chunk_size)
-                chunk_offsets.append(current_offset)
-                current_offset += chunk_size
-
-        all_memory_objs = [
-            memory_obj
-            for submission in submissions
-            for memory_obj in submission.memory_objs
-        ]
-        try:
-            with torch.cuda.stream(self.load_stream):
-                lmc_ops.batched_fused_single_layer_mla_load(
-                    cpu_tensors,
-                    group.staging.tensor,
-                    submissions[0].context.kvcaches[layer_id],
-                    group.slot_mapping,
-                    chunk_offsets,
-                    chunk_sizes,
-                )
-                event = torch.npu.Event()
-                event.record(self.load_stream)
-        except Exception:
-            # The wrapper can fail after queueing part of a transfer.  Release
-            # every retained object only after all already-submitted work.
-            cleanup_event = torch.npu.Event()
-            cleanup_event.record(self.load_stream)
-            cleanup_objs = all_memory_objs + [group.staging]
-            self._track_load_memory_objs(cleanup_event, cleanup_objs)
-            group.staging = None
-            group.failed = True
-            group.pending = []
-            raise
-
-        for submission in submissions:
-            submission.event = event
-        group.last_event = event
-        group.pending = []
-        self._record_mla_layer_load_event(layer_id, event)
-        self._track_load_memory_objs(event, all_memory_objs)
-
-    def _enqueue_mla_load(
-        self,
-        context: _MLALoadRequestContext,
-        layer_id: int,
-        memory_objs: List[MemoryObj],
-        sync: bool,
-    ) -> _MLALoadSubmission:
-        """Queue a request and fuse only complete C16 groups."""
-        submission = _MLALoadSubmission(context, layer_id, memory_objs)
-        with self._mla_load_fusion_lock:
-            if context.group is not None:
-                group = context.group
-                if group.failed:
-                    raise RuntimeError("MLA load fusion group is unusable")
-                group.pending.append(submission)
-                if len(group.pending) == len(group.members):
-                    self._submit_mla_load_group(group)
-                return submission
-
-            self._mla_unassigned_loads.append(submission)
-            if len(self._mla_unassigned_loads) >= _MLA_LOAD_FUSION_GROUP_SIZE:
-                selected = self._mla_unassigned_loads[
-                    :_MLA_LOAD_FUSION_GROUP_SIZE
-                ]
-                del self._mla_unassigned_loads[:_MLA_LOAD_FUSION_GROUP_SIZE]
-                group = self._create_mla_load_group(
-                    [item.context for item in selected]
-                )
-                group.pending = selected
-                self._submit_mla_load_group(group)
-
-            if sync and self._mla_unassigned_loads:
-                # Flush the current batch boundary without waiting for future
-                # requests.  A multi-request tail shares one staging buffer and
-                # one scatter launch; C1 naturally remains the proven
-                # single-request path.
-                tails = self._mla_unassigned_loads
-                self._mla_unassigned_loads = []
-                group = self._create_mla_load_group(
-                    [tail.context for tail in tails]
-                )
-                group.pending = tails
-                self._submit_mla_load_group(group)
-            return submission
-
-    def _finish_mla_load_context(
-        self,
-        context: _MLALoadRequestContext,
-    ) -> None:
-        """Release a group's reusable staging after its final layer event."""
-        if context.finished:
-            return
-        context.finished = True
-        with self._mla_load_fusion_lock:
-            group = context.group
-            if group is None:
-                # Only possible when a generator is cancelled before the batch
-                # boundary. Remove and release its retained CPU objects.
-                retained = []
-                remaining = []
-                for submission in self._mla_unassigned_loads:
-                    if submission.context is context:
-                        retained.extend(submission.memory_objs)
-                    else:
-                        remaining.append(submission)
-                self._mla_unassigned_loads = remaining
-                for memory_obj in retained:
-                    memory_obj.ref_count_down()
-                return
-
-            group.finished_members += 1
-            if group.finished_members != len(group.members):
-                return
-
-            if group.pending:
-                raise RuntimeError("Incomplete MLA fusion group at generator close")
-            staging = group.staging
-            group.staging = None
-            members = group.members
-            group.members = []
-            for member in members:
-                member.group = None
-            if staging is None:
-                return
-            if group.last_event is None:
-                staging.ref_count_down()
-            else:
-                self._track_load_memory_objs(group.last_event, [staging])
-
     def _lazy_initialize_buffer(self, kv_caches):
         """
         Lazily initialize the GPU buffer allocator if it is not initialized yet.
@@ -1540,6 +1308,10 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
         - New SEPARATE_KV: tuple(key_tensor, value_tensor) where each is
           [num_blocks, block_size, num_heads, head_size]
         """
+        if not self.use_mla:
+            self._lazy_initialize_non_mla_buffer(kv_caches)
+            return
+
         if self.kv_format == KVCacheFormat.UNDEFINED:
             self.kv_format = KVCacheFormat.detect(kv_caches, use_mla=self.use_mla)
 
@@ -1655,6 +1427,64 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
                 **allocator_kwargs,
             )
 
+    def _lazy_initialize_non_mla_buffer(self, kv_caches) -> None:
+        """Preserve the original allocator setup for ordinary KV caches."""
+        if not self.use_gpu or self.gpu_buffer_allocator is not None:
+            return
+
+        logger.info("Lazily initializing GPU buffer.")
+        self.kv_format = KVCacheFormat.detect(kv_caches, use_mla=False)
+        if self.kv_format == KVCacheFormat.UNDEFINED:
+            raise ValueError(
+                "Undefined KV cache format detected. "
+                "Unable to determine the format of input kv_caches."
+            )
+
+        logger.info(f"Detected KV cache format: {self.kv_format.name}")
+        first_layer_cache = kv_caches[0]
+
+        if self.kv_format == KVCacheFormat.SEPARATE_KV:
+            key_tensor = first_layer_cache[0]
+            value_tensor = first_layer_cache[1]
+            assert key_tensor.shape == value_tensor.shape, (
+                "Key and Value tensors must have identical shapes, "
+                f"got key={key_tensor.shape}, value={value_tensor.shape}"
+            )
+            k_cache_shape_per_layer = key_tensor.shape
+            self.vllm_two_major = False
+        elif self.kv_format == KVCacheFormat.MERGED_KV:
+            assert (
+                first_layer_cache.shape[0] == 2
+                or first_layer_cache.shape[1] == 2
+            ), (
+                "MERGED_KV format should have shape [num_layers, 2, "
+                "num_blocks, block_size, num_heads, head_size] or "
+                "[num_layers, num_blocks, 2, block_size, num_heads, "
+                f"head_size]Got shape: {first_layer_cache.shape}"
+            )
+            self.vllm_two_major = first_layer_cache.shape[0] == 2
+            if self.vllm_two_major:
+                k_cache_shape_per_layer = first_layer_cache[0].shape
+            else:
+                k_cache_shape_per_layer = first_layer_cache[:, 0].shape
+        else:
+            raise ValueError(f"Unsupported KV cache format: {self.kv_format}")
+
+        max_tokens = k_cache_shape_per_layer[0] * k_cache_shape_per_layer[1]
+        logger.info(
+            f"Lazily initializing GPU buffer:\n"
+            f"  - Format: {self.kv_format.name}\n"
+            f"  - Key cache shape per layer: {k_cache_shape_per_layer}\n"
+            f"  - Max tokens: {max_tokens}"
+        )
+
+        num_elements_key = k_cache_shape_per_layer.numel()
+        gpu_buffer_size = num_elements_key * 2 * self.element_size
+        self.gpu_buffer_allocator = GPUMemoryAllocator(
+            gpu_buffer_size,
+            device=self.device,
+        )
+
     def _initialize_mla_pointers(self) -> torch.Tensor:
         assert self.kvcaches is not None
         assert self.kvcaches_device is not None
@@ -1744,8 +1574,22 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
         slot_mapping: torch.Tensor = kwargs["slot_mapping"]
         sync: bool = kwargs["sync"]
 
-        self._reap_completed_load_transfers()
         self._lazy_initialize_buffer(self.kvcaches)
+
+        if self.kv_format != KVCacheFormat.MLA_KV:
+            # Preserve the original Ascend Layerwise implementation byte-for-
+            # byte in behavior for ordinary merged/separate KV caches.  The
+            # event coalescing and deferred MemoryObj lifetime below are MLA
+            # optimizations and must not alter the established KV pipeline.
+            yield from self._batched_to_gpu_non_mla(
+                starts,
+                ends,
+                slot_mapping,
+                sync,
+            )
+            return
+
+        self._reap_completed_load_transfers()
 
         slot_mapping_chunks = []
         for start, end in zip(starts, ends, strict=False):
@@ -1753,23 +1597,14 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
 
         # TODO(Jiayi): Optimize away this `cat`
         slot_mapping_full = torch.cat(slot_mapping_chunks, dim=0)
-
-        # ``slot_mapping_full`` is allocated on the current compute stream but
-        # consumed asynchronously by kernels enqueued on ``load_stream``.
-        # Keep its storage out of the caching allocator's reuse pool until the
-        # load stream has finished reading it. Without this, concurrent
-        # layerwise retrieves can observe another request's slot mapping and
-        # scatter KV data into the wrong request's pages.
-        slot_mapping_full.record_stream(self.load_stream)
-
-        # ``record_stream`` protects the tensor's lifetime, but does not order
-        # the producer and consumer streams. Record readiness immediately
-        # after the async cat and make the load stream wait before any kernel
-        # reads the mapping.
         current_stream = torch.cuda.current_stream()
-        slot_mapping_ready_event = torch.npu.Event()
-        slot_mapping_ready_event.record(current_stream)
-        self.load_stream.wait_event(slot_mapping_ready_event)
+        if self.kv_format == KVCacheFormat.MLA_KV:
+            # MLA-specific async kernels consume this mapping on load_stream.
+            # Protect both allocator lifetime and producer/consumer ordering.
+            slot_mapping_full.record_stream(self.load_stream)
+            slot_mapping_ready_event = torch.npu.Event()
+            slot_mapping_ready_event.record(current_stream)
+            self.load_stream.wait_event(slot_mapping_ready_event)
 
         num_tokens = len(slot_mapping_full)
         mem_fmt = (
@@ -1788,33 +1623,32 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
             chunk_offsets.append(current_offset)
             current_offset += chunk_size
 
-        mla_load_context: Optional[_MLALoadRequestContext] = None
-        if (
-            self.use_gpu
-            and self.kv_format == KVCacheFormat.MLA_KV
-            and self._fuse_mla_layerwise_requests
-        ):
-            mla_load_context = _MLALoadRequestContext(
-                slot_mapping_full,
-                chunk_sizes,
-                self.kvcaches,
-            )
-
         tmp_gpu_buffer_obj: Optional[MemoryObj] = None
-        if self.use_gpu and mla_load_context is None:
+        if self.use_gpu:
             buffer_shape = self.get_shape(num_tokens)
-            tmp_gpu_buffer_obj = self._allocate_load_staging(
-                buffer_shape,
-                mem_fmt,
-            )
+            if self.kv_format == KVCacheFormat.MLA_KV:
+                tmp_gpu_buffer_obj = self._allocate_load_staging(
+                    buffer_shape,
+                    mem_fmt,
+                )
+            else:
+                assert self.gpu_buffer_allocator is not None
+                tmp_gpu_buffer_obj = self.gpu_buffer_allocator.allocate(
+                    buffer_shape,
+                    self.dtype,
+                    mem_fmt,
+                )
             assert tmp_gpu_buffer_obj is not None, (
                 "Failed to allocate NPU buffer in NPUConnector"
             )
             assert tmp_gpu_buffer_obj.tensor is not None
 
         previous_load_event: Optional[torch.npu.Event] = None
-        previous_mla_submission: Optional[_MLALoadSubmission] = None
         untracked_memory_objs: List[MemoryObj] = []
+        coalesce_mla_tail_events = (
+            self.use_gpu
+            and self.kv_format == KVCacheFormat.MLA_KV
+        )
 
         try:
             for layer_id in range(self.num_layers):
@@ -1824,51 +1658,35 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
                 for memory_obj in untracked_memory_objs:
                     memory_obj.ref_count_up()
                 event_to_wait = previous_load_event
-                if previous_mla_submission is not None:
-                    event_to_wait = previous_mla_submission.event
-                if (
-                    sync
-                    and event_to_wait is not None
-                    and not self._defer_mla_compute_wait
-                ):
-                    # Only wait for this retriever's previous layer. Waiting for
-                    # the whole load stream can also include layers already
-                    # queued by other requests, unnecessarily stalling compute.
-                    current_stream.wait_event(event_to_wait)
+                if sync and event_to_wait is not None:
+                    # Event mode waits only for this retriever's previous
+                    # layer. Stream mode is retained as an opt-in ablation of
+                    # the original, more conservative dependency.
+                    self._wait_for_mla_load(current_stream, event_to_wait)
                 if layer_id > 0:
                     logger.debug(f"Finished loading layer {layer_id - 1}")
                 # memobj -> gpu_buffer -> kvcaches
                 with torch.cuda.stream(self.load_stream):
                     if self.kv_format == KVCacheFormat.MLA_KV:
                         if self.use_gpu:
-                            if mla_load_context is not None:
-                                retained_memory_objs = untracked_memory_objs
-                                untracked_memory_objs = []
-                                previous_mla_submission = self._enqueue_mla_load(
-                                    mla_load_context,
-                                    layer_id,
-                                    retained_memory_objs,
-                                    sync,
+                            assert tmp_gpu_buffer_obj is not None
+                            assert tmp_gpu_buffer_obj.tensor is not None
+                            cpu_tensors = []
+                            for memory_obj in memory_objs_layer:
+                                assert memory_obj.tensor is not None
+                                assert (
+                                    memory_obj.metadata.fmt
+                                    == MemoryFormat.KV_MLA_FMT
                                 )
-                            else:
-                                assert tmp_gpu_buffer_obj is not None
-                                assert tmp_gpu_buffer_obj.tensor is not None
-                                cpu_tensors = []
-                                for memory_obj in memory_objs_layer:
-                                    assert memory_obj.tensor is not None
-                                    assert (
-                                        memory_obj.metadata.fmt
-                                        == MemoryFormat.KV_MLA_FMT
-                                    )
-                                    cpu_tensors.append(memory_obj.tensor)
-                                lmc_ops.batched_fused_single_layer_mla_load(
-                                    cpu_tensors,
-                                    tmp_gpu_buffer_obj.tensor,
-                                    self.kvcaches[layer_id],
-                                    slot_mapping_full,
-                                    chunk_offsets,
-                                    chunk_sizes,
-                                )
+                                cpu_tensors.append(memory_obj.tensor)
+                            lmc_ops.batched_fused_single_layer_mla_load(
+                                cpu_tensors,
+                                tmp_gpu_buffer_obj.tensor,
+                                self.kvcaches[layer_id],
+                                slot_mapping_full,
+                                chunk_offsets,
+                                chunk_sizes,
+                            )
                         else:
                             for start, end, memory_obj in zip(
                                 starts, ends, memory_objs_layer, strict=False
@@ -1921,16 +1739,22 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
                                 True,
                                 self.vllm_two_major,
                             )
-                    if previous_mla_submission is None:
+                    if coalesce_mla_tail_events and not sync:
+                        self._defer_load_memory_objs_until_tail(
+                            untracked_memory_objs
+                        )
+                        untracked_memory_objs = []
+                        previous_load_event = None
+                    elif coalesce_mla_tail_events:
+                        previous_load_event = self._record_load_tail_fence(
+                            untracked_memory_objs
+                        )
+                        untracked_memory_objs = []
+                    else:
                         previous_load_event = torch.npu.Event()
                         previous_load_event.record(self.load_stream)
-                        if self.kv_format == KVCacheFormat.MLA_KV:
-                            self._record_mla_layer_load_event(
-                                layer_id,
-                                previous_load_event,
-                            )
                     logger.debug(f"Finished loading layer {layer_id}")
-                if previous_mla_submission is None:
+                if untracked_memory_objs:
                     assert previous_load_event is not None
                     self._track_load_memory_objs(
                         previous_load_event,
@@ -1941,25 +1765,21 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
 
             # synchronize the last layer
             final_load_event = previous_load_event
-            if previous_mla_submission is not None:
-                final_load_event = previous_mla_submission.event
-            if (
-                sync
-                and final_load_event is not None
-                and not self._defer_mla_compute_wait
-            ):
-                current_stream.wait_event(final_load_event)
+            if sync and final_load_event is not None:
+                self._wait_for_mla_load(current_stream, final_load_event)
 
             if self.use_gpu and tmp_gpu_buffer_obj is not None:
-                assert previous_load_event is not None
-                self._track_load_memory_objs(
-                    previous_load_event,
-                    [tmp_gpu_buffer_obj],
-                )
+                if previous_load_event is None:
+                    # Non-tail requests do not own a per-layer event.  Record
+                    # one final event per request to protect its reusable NPU
+                    # staging buffer through the last queued layer.
+                    self._record_load_tail_fence([tmp_gpu_buffer_obj])
+                else:
+                    self._track_load_memory_objs(
+                        previous_load_event,
+                        [tmp_gpu_buffer_obj],
+                    )
                 tmp_gpu_buffer_obj = None
-
-            if mla_load_context is not None:
-                self._finish_mla_load_context(mla_load_context)
 
             yield
         finally:
@@ -1971,11 +1791,126 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
             if tmp_gpu_buffer_obj is not None:
                 cleanup_memory_objs = cleanup_memory_objs + [tmp_gpu_buffer_obj]
             if cleanup_memory_objs:
-                cleanup_event = torch.npu.Event()
-                cleanup_event.record(self.load_stream)
-                self._track_load_memory_objs(cleanup_event, cleanup_memory_objs)
-            if mla_load_context is not None:
-                self._finish_mla_load_context(mla_load_context)
+                self._record_load_tail_fence(cleanup_memory_objs)
+                untracked_memory_objs = []
+                tmp_gpu_buffer_obj = None
+
+    def _batched_to_gpu_non_mla(
+        self,
+        starts: List[int],
+        ends: List[int],
+        slot_mapping: torch.Tensor,
+        sync: bool,
+    ):
+        """Original Layerwise Load path for ordinary KV cache formats."""
+        assert self.kvcaches is not None
+
+        slot_mapping_chunks = []
+        for start, end in zip(starts, ends, strict=False):
+            slot_mapping_chunks.append(slot_mapping[start:end])
+
+        # TODO(Jiayi): Optimize away this `cat`
+        slot_mapping_full = torch.cat(slot_mapping_chunks, dim=0)
+        num_tokens = len(slot_mapping_full)
+
+        chunk_offsets = []
+        chunk_sizes = []
+        current_offset = 0
+        for start, end in zip(starts, ends, strict=False):
+            chunk_size = end - start
+            chunk_sizes.append(chunk_size)
+            chunk_offsets.append(current_offset)
+            current_offset += chunk_size
+
+        tmp_gpu_buffer_obj: Optional[MemoryObj] = None
+        if self.use_gpu:
+            buffer_shape = self.get_shape(num_tokens)
+            assert self.gpu_buffer_allocator is not None
+            tmp_gpu_buffer_obj = self.gpu_buffer_allocator.allocate(
+                buffer_shape,
+                self.dtype,
+                MemoryFormat.KV_T2D,
+            )
+            assert tmp_gpu_buffer_obj is not None, (
+                "Failed to allocate NPU buffer in NPUConnector"
+            )
+            assert tmp_gpu_buffer_obj.tensor is not None
+
+        current_stream = torch.cuda.current_stream()
+        previous_layer_event = None
+
+        for layer_id in range(self.num_layers):
+            memory_objs_layer = yield
+            if sync:
+                if (
+                    self._non_mla_load_wait_mode == "event"
+                    and previous_layer_event is not None
+                ):
+                    current_stream.wait_event(previous_layer_event)
+                else:
+                    current_stream.wait_stream(self.load_stream)
+            if layer_id > 0:
+                logger.debug(f"Finished loading layer {layer_id - 1}")
+
+            with torch.cuda.stream(self.load_stream):
+                if self.use_gpu:
+                    assert tmp_gpu_buffer_obj is not None
+                    assert tmp_gpu_buffer_obj.tensor is not None
+                    cpu_tensors = []
+                    for memory_obj in memory_objs_layer:
+                        assert memory_obj.tensor is not None
+                        assert memory_obj.metadata.fmt == MemoryFormat.KV_T2D
+                        cpu_tensors.append(memory_obj.tensor)
+
+                    lmc_ops.batched_fused_single_layer_kv_transfer(
+                        cpu_tensors,
+                        tmp_gpu_buffer_obj.tensor,
+                        self.kvcaches[layer_id],
+                        slot_mapping_full,
+                        chunk_offsets,
+                        chunk_sizes,
+                        False,
+                        self.kv_format.value,
+                        True,
+                        self.vllm_two_major,
+                    )
+                else:
+                    for start, end, memory_obj in zip(
+                        starts,
+                        ends,
+                        memory_objs_layer,
+                        strict=False,
+                    ):
+                        assert memory_obj.tensor is not None
+                        lmc_ops.single_layer_kv_transfer(
+                            memory_obj.tensor,
+                            self.kvcaches[layer_id],
+                            slot_mapping[start:end],
+                            False,
+                            self.kv_format.value,
+                            True,
+                            self.vllm_two_major,
+                        )
+                if self._non_mla_load_wait_mode == "event":
+                    previous_layer_event = torch.npu.Event()
+                    previous_layer_event.record(self.load_stream)
+                logger.debug(f"Finished loading layer {layer_id}")
+
+        yield
+
+        if sync:
+            if (
+                self._non_mla_load_wait_mode == "event"
+                and previous_layer_event is not None
+            ):
+                current_stream.wait_event(previous_layer_event)
+            else:
+                current_stream.wait_stream(self.load_stream)
+
+        if self.use_gpu and tmp_gpu_buffer_obj is not None:
+            tmp_gpu_buffer_obj.ref_count_down()
+
+        yield
 
     def batched_from_gpu(
         self,
@@ -2022,12 +1957,20 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
         sync: bool = kwargs["sync"]
 
         self._lazy_initialize_buffer(self.kvcaches)
+        defer_completion = bool(
+            kwargs.get("defer_completion", False)
+            and self.kv_format == KVCacheFormat.MLA_KV
+        )
 
         slot_mapping_chunks = []
         for start, end in zip(starts, ends, strict=False):
             slot_mapping_chunks.append(slot_mapping[start:end])
 
         slot_mapping_full = torch.cat(slot_mapping_chunks, dim=0)
+        if defer_completion:
+            # Only the MLA async-completion path lets this function return
+            # before Store stream consumption finishes.
+            slot_mapping_full.record_stream(self.store_stream)
 
         num_tokens = len(slot_mapping_full)
         mem_fmt = (
@@ -2059,89 +2002,110 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
             assert tmp_gpu_buffer_obj.tensor is not None
 
         current_stream = torch.cuda.current_stream()
+        staging_transferred = False
 
-        for layer_id in range(self.num_layers):
-            memory_objs_layer = memory_objs[layer_id]
-            # kvcaches -> gpu_buffer -> memobj
-            with torch.cuda.stream(self.store_stream):
-                self.store_stream.wait_stream(current_stream)
+        try:
+            for layer_id in range(self.num_layers):
+                memory_objs_layer = memory_objs[layer_id]
+                # kvcaches -> gpu_buffer -> memobj
+                with torch.cuda.stream(self.store_stream):
+                    self.store_stream.wait_stream(current_stream)
 
-                if self.kv_format == KVCacheFormat.MLA_KV:
-                    if self.use_gpu:
-                        assert tmp_gpu_buffer_obj is not None
-                        assert tmp_gpu_buffer_obj.tensor is not None
+                    if self.kv_format == KVCacheFormat.MLA_KV:
+                        if self.use_gpu:
+                            assert tmp_gpu_buffer_obj is not None
+                            assert tmp_gpu_buffer_obj.tensor is not None
+                            cpu_tensors = []
+                            for memory_obj in memory_objs_layer:
+                                assert memory_obj.tensor is not None
+                                cpu_tensors.append(memory_obj.tensor)
+
+                            lmc_ops.batched_fused_single_layer_mla_store(
+                                cpu_tensors,
+                                tmp_gpu_buffer_obj.tensor,
+                                self.kvcaches[layer_id],
+                                slot_mapping_full,
+                                chunk_offsets,
+                                chunk_sizes,
+                            )
+                            for memory_obj in memory_objs_layer:
+                                memory_obj.metadata.fmt = MemoryFormat.KV_MLA_FMT
+                        else:
+                            for start, end, memory_obj in zip(
+                                starts, ends, memory_objs_layer, strict=False
+                            ):
+                                assert memory_obj.tensor is not None
+                                self._transfer_mla_layer(
+                                    memory_obj.tensor,
+                                    layer_id,
+                                    slot_mapping[start:end],
+                                    True,
+                                )
+                                memory_obj.metadata.fmt = MemoryFormat.KV_MLA_FMT
+
+                    elif self.use_gpu:
                         cpu_tensors = []
                         for memory_obj in memory_objs_layer:
                             assert memory_obj.tensor is not None
                             cpu_tensors.append(memory_obj.tensor)
 
-                        lmc_ops.batched_fused_single_layer_mla_store(
+                        # Fused transfer: 1 gather kernel + N D2H memcpy
+                        lmc_ops.batched_fused_single_layer_kv_transfer(
                             cpu_tensors,
                             tmp_gpu_buffer_obj.tensor,
                             self.kvcaches[layer_id],
                             slot_mapping_full,
                             chunk_offsets,
                             chunk_sizes,
+                            True,  # from_gpu
+                            self.kv_format.value,  # 1:MERGED_KV / 2:SEPARATE_KV
+                            True,  # token_major
+                            self.vllm_two_major,
                         )
-                        for memory_obj in memory_objs_layer:
-                            memory_obj.metadata.fmt = MemoryFormat.KV_MLA_FMT
                     else:
                         for start, end, memory_obj in zip(
                             starts, ends, memory_objs_layer, strict=False
                         ):
                             assert memory_obj.tensor is not None
-                            self._transfer_mla_layer(
+
+                            lmc_ops.single_layer_kv_transfer(
                                 memory_obj.tensor,
-                                layer_id,
+                                self.kvcaches[layer_id],
                                 slot_mapping[start:end],
                                 True,
+                                self.kv_format.value,
+                                True,
+                                self.vllm_two_major,
                             )
-                            memory_obj.metadata.fmt = MemoryFormat.KV_MLA_FMT
+                    completion_event = None
+                    if defer_completion and layer_id == self.num_layers - 1:
+                        # One request-tail fence is sufficient: all layer D2H
+                        # operations are ordered on this same Store stream.
+                        completion_event = torch.npu.Event()
+                        completion_event.record(self.store_stream)
+                    logger.debug(f"Submitted offload for layer {layer_id}")
+                yield completion_event
 
-                elif self.use_gpu:
-                    cpu_tensors = []
-                    for memory_obj in memory_objs_layer:
-                        assert memory_obj.tensor is not None
-                        cpu_tensors.append(memory_obj.tensor)
+                if sync and not defer_completion:
+                    self.store_stream.synchronize()
 
-                    # Fused transfer: 1 scatter kernel + N D2H memcpy
-                    lmc_ops.batched_fused_single_layer_kv_transfer(
-                        cpu_tensors,
-                        tmp_gpu_buffer_obj.tensor,
-                        self.kvcaches[layer_id],
-                        slot_mapping_full,
-                        chunk_offsets,
-                        chunk_sizes,
-                        True,  # from_gpu
-                        self.kv_format.value,  # 1:MERGED_KV / 2:SEPARATE_KV
-                        True,  # token_major
-                        self.vllm_two_major,
-                    )
-                else:
-                    for start, end, memory_obj in zip(
-                        starts, ends, memory_objs_layer, strict=False
-                    ):
-                        assert memory_obj.tensor is not None
-
-                        lmc_ops.single_layer_kv_transfer(
-                            memory_obj.tensor,
-                            self.kvcaches[layer_id],
-                            slot_mapping[start:end],
-                            True,
-                            self.kv_format.value,  # 1:MERGED_KV / 2:SEPARATE_KV
-                            True,
-                            self.vllm_two_major,
-                        )
-                logger.debug(f"Finished offloading layer {layer_id}")
-            yield
-
-            if sync:
+            if defer_completion:
+                staging_to_release = tmp_gpu_buffer_obj
+                tmp_gpu_buffer_obj = None
+                staging_transferred = True
+                yield staging_to_release
+            else:
+                if self.use_gpu and tmp_gpu_buffer_obj is not None:
+                    tmp_gpu_buffer_obj.ref_count_down()
+                    tmp_gpu_buffer_obj = None
+                yield
+        finally:
+            if tmp_gpu_buffer_obj is not None and not staging_transferred:
+                # Exceptional generator close: queued D2H operations may still
+                # reference staging. Synchronizing is acceptable on this rare
+                # cleanup path and prevents allocator reuse races.
                 self.store_stream.synchronize()
-
-        # free the buffer memory
-        if self.use_gpu and tmp_gpu_buffer_obj is not None:
-            tmp_gpu_buffer_obj.ref_count_down()
-        yield
+                tmp_gpu_buffer_obj.ref_count_down()
 
 
 class SGLangNPUConnector(SGLangGPUConnector):
